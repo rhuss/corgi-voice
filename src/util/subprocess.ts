@@ -135,7 +135,10 @@ export async function run(argv: string[], opts: Options): Promise<Result> {
     return { code: child.signalCode ? null : code, stdout: stdout.text(), stderr: stderr.text(), timedOut };
   } finally {
     clearTimeout(timer);
-    clearTimeout(grace);
+    // After a timeout the SIGKILL still goes out: the helper may be gone
+    // while a child that ignored SIGTERM lives on in its group. A group with
+    // a live member keeps its id, and an empty one only throws ESRCH.
+    if (!timedOut) clearTimeout(grace);
     opts.signal?.removeEventListener("abort", stop);
   }
 }

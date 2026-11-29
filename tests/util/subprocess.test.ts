@@ -92,7 +92,9 @@ test("a helper cannot open the terminal", async () => {
   });
   const text = await new Response(outer.stdout).text();
   await outer.exited;
-  if (!text.includes("control=has-tty")) return; // no terminal to test against
+  // A broken driver prints neither line and must fail, not pass as "no terminal".
+  expect(text).toMatch(/control=(has|no)-tty/);
+  if (text.includes("control=no-tty")) return console.warn("skipped: script gave the driver no terminal");
   expect(text).toContain("run=no-tty");
 });
 
@@ -110,6 +112,26 @@ test("a call past its bound also kills the helper's children", async () => {
     }
   };
   const until = Date.now() + 1000;
+  while (alive() && Date.now() < until) await Bun.sleep(50);
+  const survived = alive();
+  if (survived) process.kill(pid, "SIGKILL");
+  expect(survived).toBe(false);
+});
+
+test("a child that ignores SIGTERM is still killed after the grace", async () => {
+  const out = await run(["sh", "-c", "sh -c 'trap \"\" TERM; sleep 30' & echo $!; wait"], { timeoutMs: 200 });
+  expect(out.timedOut).toBe(true);
+  const pid = Number(out.stdout.trim());
+  expect(pid).toBeGreaterThan(0);
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = Date.now() + 1500;
   while (alive() && Date.now() < until) await Bun.sleep(50);
   const survived = alive();
   if (survived) process.kill(pid, "SIGKILL");
