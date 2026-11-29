@@ -73,3 +73,45 @@ test("a process that exits in time is not marked timed out while a grandchild ho
   const out = await run(["sh", "-c", "sleep 3 >&2 & echo done; exit 0"], { timeoutMs: 250 });
   expect(out).toMatchObject({ code: 0, stdout: "done\n", timedOut: false });
 });
+
+test("a helper cannot open the terminal", async () => {
+  // ssh asks for a password on /dev/tty, not on the pipes run() gives it.
+  const probe = ["sh", "-c", "(exec 3</dev/tty) 2>/dev/null && echo has-tty || echo no-tty"];
+  const driver = `
+    const { run } = await import(${JSON.stringify(import.meta.dir + "/../../src/util/subprocess.ts")});
+    const probe = ${JSON.stringify(probe)};
+    const control = Bun.spawn(probe, { stdin: "ignore", stdout: "pipe" });
+    console.log("control=" + (await new Response(control.stdout).text()).trim());
+    console.log("run=" + (await run(probe, { timeoutMs: 2000 })).stdout.trim());
+  `;
+  // script gives the driver a terminal of its own, whether or not the test has one.
+  const outer = Bun.spawn(["script", "-q", "/dev/null", process.execPath, "-e", driver], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const text = await new Response(outer.stdout).text();
+  await outer.exited;
+  if (!text.includes("control=has-tty")) return; // no terminal to test against
+  expect(text).toContain("run=no-tty");
+});
+
+test("a call past its bound also kills the helper's children", async () => {
+  const out = await run(["sh", "-c", "sleep 30 & echo $!; wait"], { timeoutMs: 200 });
+  expect(out.timedOut).toBe(true);
+  const pid = Number(out.stdout.trim());
+  expect(pid).toBeGreaterThan(0);
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = Date.now() + 1000;
+  while (alive() && Date.now() < until) await Bun.sleep(50);
+  const survived = alive();
+  if (survived) process.kill(pid, "SIGKILL");
+  expect(survived).toBe(false);
+});

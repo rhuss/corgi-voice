@@ -1,7 +1,10 @@
 //! Short-lived helper processes on `Bun.spawn`, each bounded by a time, an
 //! abort signal or both: a call that runs past its bound (or is aborted)
 //! gets SIGTERM, then SIGKILL 200 ms later, and `run` settles only after the
-//! process has exited.
+//! process has exited. The signals go to the helper's whole process group, so
+//! an `ssh` that `corgi` started dies with it. Each helper runs in a session
+//! of its own, without the terminal: ssh asks for a password on `/dev/tty`,
+//! not on the pipes it is given, and would take the window's keys.
 
 export type Result = {
   /** Exit code, or null when a signal ended the process. */
@@ -23,6 +26,15 @@ export type Options = {
 };
 
 const kill_grace_ms = 200;
+
+/** Signals `child`'s process group, which it leads as a detached process; `child` alone if that fails. */
+function signal(child: { pid: number; kill(sig: NodeJS.Signals): void }, sig: NodeJS.Signals): void {
+  try {
+    process.kill(-child.pid, sig);
+  } catch {
+    child.kill(sig);
+  }
+}
 
 /** A spawn failure by name, such as `FileNotFound` for a missing program. */
 export function spawnError(error: any): Error {
@@ -75,6 +87,8 @@ export async function run(argv: string[], opts: Options): Promise<Result> {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      // A new session without a controlling terminal (see the header).
+      detached: true,
     });
   } catch (error) {
     throw spawnError(error);
@@ -87,11 +101,11 @@ export async function run(argv: string[], opts: Options): Promise<Result> {
     if (timedOut || exited) return;
     timedOut = true;
     try {
-      child.kill("SIGTERM");
+      signal(child, "SIGTERM");
     } catch {}
     grace = setTimeout(() => {
       try {
-        child.kill("SIGKILL");
+        signal(child, "SIGKILL");
       } catch {}
     }, kill_grace_ms);
   };
