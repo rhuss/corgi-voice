@@ -254,8 +254,8 @@ function linkStatus(session: VoiceSession): string | null {
     case "connecting":
       return "Asking Corgi for its viewers…";
     case "lost":
-      // The poller asks again every second by itself.
-      return `${hinted(session) ?? "Corgi unreachable"}; retrying every second`;
+      // The poller asks again at its idle pace by itself: nobody speaks to a lost link.
+      return `${hinted(session) ?? "Corgi unreachable"}; retrying every 5 s`;
     default:
       return null;
   }

@@ -183,7 +183,7 @@ test("muted, unavailable and disconnected states say so", () => {
   session.reason = "Corgi unreachable: daemon not running";
   session.why = "unreachable";
   rows = screen(ui.draw(80, 20), 80, 20);
-  expect(rows[9]).toContain("Corgi unreachable: daemon not running; retrying every second");
+  expect(rows[9]).toContain("Corgi unreachable: daemon not running; retrying every 5 s");
   expect(rows[2]).toContain("Target:  Corgi unreachable");
   expect(screen(ui.draw(20, 5), 20, 5)[0]).toContain("Make this window");
   expect(screen(ui.draw(80, 13), 80, 13)[0]).toContain("Make this window");
@@ -678,7 +678,7 @@ test("a local corgi that cannot talk to Corgi gets the voice.json hint in the st
   session.reason = reason;
   session.why = "unreachable";
   session.source = "local";
-  expect(statusLine(ui)).toBe(`${reason}${corgi_hint}; retrying every second`);
+  expect(statusLine(ui)).toBe(`${reason}${corgi_hint}; retrying every 5 s`);
   // Output the local corgi does not understand gets it too.
   session.link_state = "connected";
   session.reason = "Corgi output not understood";
@@ -693,10 +693,10 @@ test("no hint for a remote machine, a stopped Corgi or a missing viewer", () => 
   session.why = "unreachable";
   session.reason = 'marovo unreachable: JSON Parse error: Unexpected identifier "HTTP"';
   session.source = "marovo";
-  expect(statusLine(ui)).toBe(`${session.reason}; retrying every second`);
+  expect(statusLine(ui)).toBe(`${session.reason}; retrying every 5 s`);
   session.reason = "Corgi unreachable: NoRuntime";
   session.source = "local";
-  expect(statusLine(ui)).toBe("Corgi unreachable: NoRuntime; retrying every second");
+  expect(statusLine(ui)).toBe("Corgi unreachable: NoRuntime; retrying every 5 s");
   session.link_state = "connected";
   session.reason = "Corgi output not understood";
   session.why = "not_understood";
@@ -857,7 +857,7 @@ test("a machine a viewer shows that stopped answering is named in the target and
   session.why = "unreachable";
   const rows = screen(ui.draw(80, 20), 80, 20);
   expect(rows[2]).toContain("Target:  marovo unreachable");
-  expect(rows[9]).toContain("marovo unreachable: RequestTimedOut; retrying every second");
+  expect(rows[9]).toContain("marovo unreachable: RequestTimedOut; retrying every 5 s");
 });
 
 /** Ctrl+A and Ctrl+K: empties the path field. */

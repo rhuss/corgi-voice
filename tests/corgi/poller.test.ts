@@ -1,5 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
-import { Poller, machineNames, bound_ms, fallback_ms, interval_ms, machine_list_ms } from "../../src/corgi/poller";
+import { Poller, machineNames, attend_ms, bound_ms, fallback_ms, idle_ms, interval_ms, machine_list_ms } from "../../src/corgi/poller";
 import { fresh_ms } from "../../src/corgi/viewers";
 import { fakeCorgi, listJson, listReply, machineList, type FakeCorgi, type Scenario } from "../fixtures/corgi";
 
@@ -11,7 +11,8 @@ afterEach(() => {
 });
 function make(scenario: Scenario, opts: Partial<ConstructorParameters<typeof Poller>[0]> = {}) {
   const fake = fakeCorgi(scenario),
-    poller = new Poller({ cmd: fake.cmd, intervalMs: 150, ...opts });
+    // One pace, idle or not, unless a test sets the idle one.
+    poller = new Poller({ cmd: fake.cmd, intervalMs: 150, idleMs: 150, ...opts });
   fakes.push(fake);
   pollers.push(poller);
   return { fake, poller };
@@ -60,7 +61,7 @@ test("a remote machine that takes 10 s never delays the local target", async () 
   await until(() => poller.machines.find(m => m.name === "marovo")?.error === "no answer in time", 3000);
 }, 10_000);
 
-test("a machine whose data is older than 2 s stops being a candidate", async () => {
+test("at delivery, a machine whose data is older than 2 s is not a candidate", async () => {
   let offset = 0;
   const { fake, poller } = make(
     { machineList: machineList(["local", "marovo"]), machines: { local, marovo: remote } },
@@ -73,7 +74,66 @@ test("a machine whose data is older than 2 s stops being a candidate", async () 
   fake.set({ machineList: machineList(["local", "marovo"]), machines: { local: { ...local, delayMs: 10_000 }, marovo: remote } });
   await Bun.sleep(400);
   offset = 2500;
-  await until(() => poller.resolve().target?.machine === "marovo", 3000);
+  await until(() => poller.resolve(fresh_ms).target?.machine === "marovo", 3000);
+});
+
+test("idle, a machine is asked every idle interval; attending asks at once, then every interval until the hold runs out", async () => {
+  const { fake, poller } = make(
+    { machineList: machineList(["local"]), machines: { local } },
+    { intervalMs: 100, idleMs: 1000, attendMs: 600 },
+  );
+  const count = () => asked(fake).filter(n => n === "local").length;
+  await poller.start();
+  await Bun.sleep(500);
+  expect(count()).toBe(1);
+  const before = count();
+  poller.attend();
+  // At once, not at the next idle poll.
+  await until(() => count() > before, 300);
+  await Bun.sleep(400);
+  expect(count() - before).toBeGreaterThanOrEqual(3);
+  // Attending again within the hold changes nothing but the hold.
+  poller.attend();
+  // The hold ran out: back to the idle pace.
+  await Bun.sleep(800);
+  const after = count();
+  await Bun.sleep(700);
+  expect(count() - after).toBeLessThanOrEqual(1);
+});
+
+test("without machine list, the --all-machines fallback keeps the same idle and attending pace", async () => {
+  const { fake, poller } = make(
+    {
+      machineList: { stderr: "corgi: unknown command machine\n", code: 2 },
+      machines: { local },
+      allMachines: { stdout: JSON.stringify({ machines: [] }), code: 0 },
+    },
+    { intervalMs: 100, fallbackMs: 100, idleMs: 1000, attendMs: 600 },
+  );
+  const all = () => fake.calls().filter(c => c.argv.includes("--all-machines")).length;
+  await poller.start();
+  await until(() => all() === 1);
+  await Bun.sleep(500);
+  expect(all()).toBe(1);
+  poller.attend();
+  await until(() => all() >= 3, 600);
+});
+
+test("between idle polls the window keeps its target; a delivery still needs data under 2 s old", async () => {
+  let offset = 0;
+  const { poller } = make(
+    { machineList: machineList(["local"]), machines: { local } },
+    { idleMs: 5000, boundMs: 1500, now: () => Date.now() + offset },
+  );
+  await poller.start();
+  expect(poller.resolve().target?.machine).toBe("local");
+  // Older than 2 s, but within an idle interval and a call's bound.
+  offset = 6000;
+  expect(poller.resolve().target?.machine).toBe("local");
+  expect(poller.resolve(fresh_ms).target).toBeNull();
+  // Older than that: the machine stopped answering.
+  offset = 7600;
+  expect(poller.resolve().target).toBeNull();
 });
 
 test("the one watched viewer wins across machines", async () => {
@@ -217,7 +277,9 @@ test("machine names that would read as options or hold spaces are never passed t
   ]);
 });
 
-test("the spec's defaults: each machine asked every second and bounded below the 2 s freshness, the list every 30 s", () => {
+test("the defaults: each machine asked every 5 s, and every second for 30 s after speech, bounded below the 2 s freshness, the list every 30 s", () => {
+  expect(idle_ms).toBe(5000);
+  expect(attend_ms).toBe(30_000);
   expect(interval_ms).toBe(1000);
   expect(bound_ms).toBe(1500);
   expect(fresh_ms).toBe(2000);

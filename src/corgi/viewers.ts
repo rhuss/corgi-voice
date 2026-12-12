@@ -45,7 +45,9 @@ export type Resolution =
   | { target: null; reason: string; why: Why; source: string | null };
 export type Parsed = { ok: true; viewers: Viewer[]; panes: Map<number, PaneInfo> } | { ok: false; reason: "not-understood" };
 
-/** How old a machine's data may be and still choose a target. */
+/** How old a machine's data may be and still choose a target at delivery
+ * (FR-007). The window and dictation's gate allow more: the poller's own
+ * bound, which covers its slower pace while nobody speaks. */
 export const fresh_ms = 2000;
 export const not_understood = "Corgi output not understood";
 export const no_viewer = "no viewer attached";
@@ -109,9 +111,9 @@ export function paneLabel(pane: Record<string, unknown>): string {
   }
   return `pane ${number(pane.id) ?? "?"}`;
 }
-/** Whether `m` may choose a target at `now`. */
-export function isFresh(m: Machine, now: number): boolean {
-  return m.state === "ok" && m.fetchedAt > 0 && now - m.fetchedAt <= fresh_ms;
+/** Whether `m` may choose a target at `now`, its data being at most `freshMs` old. */
+export function isFresh(m: Machine, now: number, freshMs = fresh_ms): boolean {
+  return m.state === "ok" && m.fetchedAt > 0 && now - m.fetchedAt <= freshMs;
 }
 /** Each fresh machine's candidate: its viewer with a focused pane and the
  * highest `active` (ties: lower id). */
@@ -123,18 +125,19 @@ function candidate(m: Machine): Viewer | null {
 }
 /**
  * The target among `machines` (in Corgi's listing order) at `now` (FR-006):
- * one candidate per fresh machine; then the only watched one; then the
- * machine of the `previous` successful delivery, then `local`, then the first
- * listed. `active` values of different machines are never compared.
+ * one candidate per fresh machine (data at most `freshMs` old); then the only
+ * watched one; then the machine of the `previous` successful delivery, then
+ * `local`, then the first listed. `active` values of different machines are
+ * never compared.
  */
-export function resolve(machines: Machine[], previous: string | null, now: number): Resolution {
+export function resolve(machines: Machine[], previous: string | null, now: number, freshMs = fresh_ms): Resolution {
   const found: { m: Machine; v: Viewer }[] = [];
   for (const m of machines) {
-    if (!isFresh(m, now)) continue;
+    if (!isFresh(m, now, freshMs)) continue;
     const v = candidate(m);
     if (v) found.push({ m, v });
   }
-  if (!found.length) return { target: null, ...whyNone(machines, now) };
+  if (!found.length) return { target: null, ...whyNone(machines, now, freshMs) };
   let pool = found;
   // Watched candidates win over the others; among several, or none, the tie-break goes on.
   if (pool.length > 1) {
@@ -165,16 +168,16 @@ export function resolve(machines: Machine[], previous: string | null, now: numbe
 /** Why there is no target: Corgi's output not understood; a machine that
  * stopped answering while a viewer seems to show it; no viewer; or Corgi
  * unreachable; and the machine whose error that is, if any. */
-function whyNone(machines: Machine[], now: number): { reason: string; why: Why; source: string | null } {
+function whyNone(machines: Machine[], now: number, freshMs: number): { reason: string; why: Why; source: string | null } {
   const misread = (m: Machine) => ({ reason: not_understood, why: "not_understood", source: m.name }) as const,
     local = machines.find(m => m.name === "local");
   if (local?.state === "not-understood") return misread(local);
-  const fresh = machines.filter(m => isFresh(m, now));
+  const fresh = machines.filter(m => isFresh(m, now, freshMs));
   if (fresh.length) {
     // A viewer without a focused pane on any machine that answers shows
     // another machine: one that stopped answering, when there is one.
     const elsewhere = fresh.some(m => m.viewers.some(v => v.pane === null)),
-      down = machines.filter(m => !isFresh(m, now) && m.state !== "not-understood"),
+      down = machines.filter(m => !isFresh(m, now, freshMs) && m.state !== "not-understood"),
       // The one whose last answer had a focused viewer is the likeliest.
       likely = down.find(m => m.viewers.some(v => v.pane !== null)) ?? down[0];
     if (elsewhere && likely)

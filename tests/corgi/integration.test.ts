@@ -26,7 +26,7 @@ const one: Scenario = {
 function make(scenario: Scenario, script: string[], recorder?: Recorder) {
   const fake = fakeCorgi(scenario);
   const s = new VoiceSession({
-    link: new CorgiLink({ cmd: fake.cmd, intervalMs: 100, boundMs: 4000 }),
+    link: new CorgiLink({ cmd: fake.cmd, intervalMs: 100, idleMs: 100, boundMs: 4000 }),
     transcriber: { transcribe: async () => ({ text: script.shift() ?? "" }), on: () => {} },
     segmenter: new Segmenter({ threshold: 44, timing: { silence: 0.5 }, now: () => performance.now() }),
     now: () => performance.now(),

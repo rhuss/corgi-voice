@@ -238,6 +238,8 @@ export class VoiceSession {
       return;
     }
     const done = this.deps.segmenter.push(f);
+    // Speech that would be typed asks Corgi more often, so its target is fresh by its delivery.
+    if (this.deps.segmenter.recording && !this.muted) this.deps.link.attend?.();
     this.pause = this.deps.segmenter.pause;
     for (const segment of done) this.segmented(segment);
     if (this.deps.segmenter.recording && !this.current) this.begun();

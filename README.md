@@ -96,6 +96,8 @@ If your `corgi` is an alias, pass the executable's path: `corgi-voice --corgi ~/
 
 When your viewer shows a Corgi remote machine, the text goes to the focused pane there.
 corgi-voice asks `corgi machine list` for the machines and polls each one on its own, so a slow machine never holds up the local one.
+It asks each machine every 5 seconds while you are quiet; when you speak it asks at once, then every second until 30 seconds after you stop, so the text goes where the focus is as you finish.
+The window can lag a focus change by up to 5 seconds until you speak.
 Audio never leaves your machine; only the text goes to `corgi pane send --machine NAME`.
 
 When several viewers on several machines have a focused pane, the one whose terminal window has focus wins.

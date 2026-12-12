@@ -31,6 +31,9 @@ export type LinkEvents = {
  */
 export interface VoiceLink {
   watch(): Promise<Seen>;
+  /** Speech that would be typed is being heard: the target must be fresh
+   * by its delivery. Called for every frame of it. */
+  attend?(): void;
   type(text: string): Promise<Typed>;
   on<K extends keyof LinkEvents>(event: K, fn: LinkEvents[K]): void;
   close(): void;

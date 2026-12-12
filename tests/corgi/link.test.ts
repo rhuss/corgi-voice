@@ -17,7 +17,7 @@ const one: Scenario = {
 };
 function make(scenario: Scenario = one, opts: Partial<CorgiLinkOptions> = {}) {
   const fake = fakeCorgi(scenario),
-    link = new CorgiLink({ cmd: fake.cmd, intervalMs: 100, boundMs: 4000, ...opts });
+    link = new CorgiLink({ cmd: fake.cmd, intervalMs: 100, idleMs: 100, boundMs: 4000, ...opts });
   fakes.push(fake);
   links.push(link);
   return { fake, link };
@@ -480,4 +480,26 @@ test("a pane that takes no text, and the voice's own pane, are logged without a 
     expect.stringMatching(/^delivery: failed machine=local pane=5 ms=\d+ error=VoicePane$/),
   ]);
   expect([...fake.sends(), ...own.fake.sends()]).toEqual([]);
+});
+
+test("attending asks Corgi at once instead of at the next idle poll", async () => {
+  const { fake, link } = make(one, { idleMs: 5000 });
+  await link.watch();
+  const lists = () => fake.calls().filter(c => c.argv.join(" ") === "list --json").length,
+    before = lists();
+  link.attend();
+  await until(() => lists() > before, 500);
+});
+
+test("a delivery needs data under 2 s old, while the window keeps its target between idle polls", async () => {
+  let offset = 0;
+  const { link } = make(one, { idleMs: 5000, boundMs: 1500, now: () => Date.now() + offset }),
+    views: Seen[] = [];
+  expect((await link.watch()).viewer).toBe(true);
+  link.on("viewer", v => views.push(v));
+  offset = 3000;
+  expect(await rejection(link.type("hello"))).toBe("NoViewer");
+  // The window saw no change: 3 s old data still shows the target.
+  await Bun.sleep(250);
+  expect(views).toEqual([]);
 });

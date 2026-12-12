@@ -26,6 +26,7 @@ class FakeLink implements VoiceLink {
   events = new Events();
   calls: { op: string; value?: unknown; at: number }[] = [];
   watches = 0;
+  attends = 0;
   closed = false;
   /** Whether a viewer would take text, as the watch reply says. */
   viewer = true;
@@ -49,6 +50,9 @@ class FakeLink implements VoiceLink {
   }
   on(_event: "viewer", fn: (seen: Seen) => void) {
     this.events.on("viewer", fn);
+  }
+  attend() {
+    this.attends++;
   }
   close() {
     this.closed = true;
@@ -143,6 +147,17 @@ test("utterances are typed one delivery at a time", async () => {
   expect(most).toBe(1);
   // The UI names where the text goes.
   expect(s.focus).toBe("dictation");
+});
+
+test("speech being heard keeps the link attentive; muted speech does not", async () => {
+  const { s, link } = session(["hello"]);
+  await s.start();
+  s.setMuted(true);
+  speak(s);
+  expect(link.attends).toBe(0);
+  s.setMuted(false);
+  speak(s);
+  expect(link.attends).toBeGreaterThan(10);
 });
 
 test("a delivery that never returns fails at the bound without holding up the next", async () => {

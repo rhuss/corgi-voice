@@ -9,13 +9,14 @@ import { ellipsis, spaced } from "../util/text";
 import { Events, deadline_ms, type LinkEvents, type Seen, type Typed, type VoiceLink } from "../voice/link";
 import { Poller, on } from "./poller";
 import { lines, reasonFor, notFound } from "./errors";
-import type { Resolution, Target } from "./viewers";
+import { fresh_ms, type Resolution, type Target } from "./viewers";
 
 export type CorgiLinkOptions = {
   cmd: string;
   /** The pane corgi-voice runs in on the local machine (`CORGI_PANE`), never typed into. */
   ownPane?: number | null;
   intervalMs?: number;
+  idleMs?: number;
   boundMs?: number;
   deliverMs?: number;
   now?: () => number;
@@ -57,7 +58,14 @@ export class CorgiLink implements VoiceLink {
     this.log = opts.log ?? (() => {});
     this.poller =
       opts.poller ??
-      new Poller({ cmd: opts.cmd, intervalMs: opts.intervalMs, boundMs: opts.boundMs, now: opts.now, log: this.log });
+      new Poller({
+        cmd: opts.cmd,
+        intervalMs: opts.intervalMs,
+        idleMs: opts.idleMs,
+        boundMs: opts.boundMs,
+        now: opts.now,
+        log: this.log,
+      });
     this.poller.on("change", r => {
       if (!this.closed) this.events.emitViewer(seen(r));
     });
@@ -69,6 +77,10 @@ export class CorgiLink implements VoiceLink {
   }
   on<K extends keyof LinkEvents>(event: K, fn: LinkEvents[K]): void {
     this.events.on(event, fn);
+  }
+  /** Speech is being heard: Corgi is asked at once, then every second. */
+  attend(): void {
+    if (!this.closed) this.poller.attend();
   }
   /** Types `text` into the target, after the deliveries before it. */
   type(text: string): Promise<Typed> {
@@ -94,8 +106,8 @@ export class CorgiLink implements VoiceLink {
       reject(Error(why));
     };
     if (this.closed) return unsent("NoViewer");
-    // Resolved again as it starts: the newest data counts, and stale data does not.
-    const r = this.poller.resolve();
+    // Resolved again as it starts: the newest data counts, and data over 2 s old does not (FR-007).
+    const r = this.poller.resolve(fresh_ms);
     if (!r.target) return unsent("NoViewer");
     const target = r.target;
     if (target.machine === "local" && this.ownPane !== null && target.pane === this.ownPane)
