@@ -77,8 +77,9 @@ function setup(opts: Partial<Options> = {}) {
       setThreshold: pct => calls.thresholds.push(pct),
       listDevices: async () => ({
         devices: [
-          { id: "0", label: "Studio Microphone", default: false },
-          { id: "1", label: "MacBook Pro Microphone", default: true },
+          { id: "default", label: "System default (MacBook Pro Microphone)", default: true },
+          { id: "Studio Microphone", label: "Studio Microphone", default: false },
+          { id: "MacBook Pro Microphone", label: "MacBook Pro Microphone", default: false },
         ],
       }),
       switchDevice: d => calls.switched.push(d),
@@ -552,18 +553,27 @@ test("the target names the pane the next text goes to", () => {
 });
 
 test("the device picker lists microphones and switches to one", async () => {
-  const { ui, calls } = setup();
+  const { ui, calls } = setup({ device: "(default)" });
   ui.input("d");
   expect(screen(ui.draw(80, 20), 80, 20).join("\n")).toContain("Listing microphones…");
   await Bun.sleep(0);
   const rows = screen(ui.draw(80, 20), 80, 20).join("\n");
-  expect(rows).toContain("Studio Microphone");
-  expect(rows).toContain("❯ MacBook Pro Microphone  (default)");
-  ui.input("\x1b[A");
+  expect(rows).toContain("❯ System default (MacBook Pro Microphone)");
+  expect(rows).toContain("  Studio Microphone");
+  expect(rows).not.toContain("Microphone  (default)");
+  ui.input("\x1b[B");
   ui.input("\r");
-  expect(calls.switched.map(d => d.id)).toEqual(["0"]);
+  expect(calls.switched.map(d => d.id)).toEqual(["Studio Microphone"]);
   expect(ui.picker).toBeNull();
   expect(screen(ui.draw(80, 20), 80, 20)[3]).toContain("Device:  Studio Microphone");
+  // The picker opens on the chosen device; the system default goes back to following the system.
+  ui.input("d");
+  await Bun.sleep(0);
+  expect(screen(ui.draw(80, 20), 80, 20).join("\n")).toContain("❯ Studio Microphone");
+  ui.input("\x1b[A");
+  ui.input("\r");
+  expect(calls.switched.map(d => d.default)).toEqual([false, true]);
+  expect(screen(ui.draw(80, 20), 80, 20)[3]).toContain("Device:  (default)");
   ui.input("d");
   ui.input("\x1b");
   expect(ui.picker).toBeNull();

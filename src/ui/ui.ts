@@ -837,10 +837,7 @@ export class VoiceUi {
     const p = this.picker!,
       lines = p.loading
         ? ["Listing microphones…"]
-        : p.devices.map(
-            (d, i) =>
-              `${i === p.choice ? "❯" : " "} ${spaced(d.label)}${d.default ? "  (default)" : ""}`,
-          ),
+        : p.devices.map((d, i) => `${i === p.choice ? "❯" : " "} ${spaced(d.label)}`),
       width = Math.min(cols - 4, Math.max(36, ...lines.map(l => displayWidth(l) + 4))),
       height = Math.min(rows - 4, lines.length + (p.notice ? 5 : 4)),
       left = Math.floor((cols - width) / 2),

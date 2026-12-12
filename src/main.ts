@@ -653,8 +653,9 @@ async function voice(
     setThreshold: pct => tuning.setThreshold(pct),
     listDevices: () => capture.listDevices(),
     switchDevice: device => {
-      logger.info("microphone switched", { device: device.id });
-      mic.switch(device.id);
+      logger.info("microphone switched", { device: device.default ? "(default)" : device.id });
+      // The system default follows the system's choice; any other entry pins its device.
+      mic.switch(device.default ? null : device.id);
     },
     quit: quitting.press,
     recorder,

@@ -74,7 +74,7 @@ Flags:
 | `--threshold N` | speech threshold, 0 to 100 |
 | `--silence S` | seconds of silence that end an utterance, 0.5 to 10 |
 | `--port N` | whisper-server port, 1024 to 65535 (default: a free one) |
-| `--device NAME` | microphone (default: the system's) |
+| `--device NAME` | microphone, by its name in the `d` picker (default: the system's) |
 | `--transcripts DIR` | transcript folder for this run |
 | `--no-filter` | run Whisper without the speech filter |
 | `--verbose` | write a log to `voice.log` in the state folder |
@@ -115,7 +115,7 @@ A running recording goes on meanwhile; its passages are written and marked "reco
 | `+` `-`, mouse wheel | threshold up or down by 2 |
 | `t` | gauge the threshold: stay quiet 10 s while the music plays; Esc cancels |
 | `f` | speech filter on or off (restarts the Whisper server) |
-| `d` | pick the microphone |
+| `d` | pick the microphone: *System default* follows the system's choice, a named one stays on that device |
 | `?` | help on every option |
 | `r` | record a transcript; again to pause and resume |
 | `R` | stop the recording |
