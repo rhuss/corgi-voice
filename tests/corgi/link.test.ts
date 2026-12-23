@@ -1,7 +1,9 @@
 import { test, expect, afterEach } from "bun:test";
 import { chmodSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { CorgiLink, type CorgiLinkOptions } from "../../src/corgi/link";
 import type { Poller } from "../../src/corgi/poller";
+import type { Options, Result } from "../../src/util/subprocess";
 import { deadline_ms, type Seen } from "../../src/voice/link";
 import { fakeCorgi, listReply, machineList, type FakeCorgi, type Scenario } from "../fixtures/corgi";
 
@@ -111,15 +113,13 @@ test("a delivery with no answer is abandoned at 2 s, killed, and the next waits 
   const { link, fake } = make({ ...one, send: { "local:5": { delayMs: 5000 } } });
   await link.watch();
   const started = Date.now();
-  const first = rejection(link.type("stuck"));
-  const second = link.type("next").catch(error => error);
-  expect(await first).toBe("Timeout");
+  expect(await rejection(link.type("stuck"))).toBe("Timeout");
   const rejectedAt = Date.now();
   const abandoned = Date.now() - started;
   expect(abandoned).toBeGreaterThanOrEqual(1950);
   expect(abandoned).toBeLessThan(2400);
   fake.set(one);
-  await second;
+  await link.type("next");
   const sends = fake.sends();
   expect(sends.map(s => s.stdin)).toEqual(["stuck", "next"]);
   // The second started only after the first was abandoned, and long before the
@@ -131,13 +131,14 @@ test("a delivery with no answer is abandoned at 2 s, killed, and the next waits 
 }, 15_000);
 
 test("deliveries run strictly one at a time in order", async () => {
-  const { link, fake } = make({ ...one, send: { "local:5": { delayMs: 150 } } });
+  // The four share one bound, so it is longer than a busy machine takes for them.
+  const { link, fake } = make({ ...one, send: { "local:5": { delayMs: 150 } } }, { deliverMs: 10_000 });
   await link.watch();
   await Promise.all(["a", "b", "c", "d"].map(t => link.type(t)));
   const sends = fake.sends();
   expect(sends.map(s => s.stdin)).toEqual(["a", " b", " c", " d"]);
   for (let i = 1; i < sends.length; i++) expect(sends[i].at - sends[i - 1].at).toBeGreaterThanOrEqual(150);
-});
+}, 15_000);
 
 test("only stale viewer data at delivery: no pane send, NoViewer", async () => {
   let offset = 0;
@@ -502,4 +503,209 @@ test("a delivery needs data under 2 s old, while the window keeps its target bet
   // The window saw no change: 3 s old data still shows the target.
   await Bun.sleep(250);
   expect(views).toEqual([]);
+});
+
+/** A poller that always resolves to pane 5 of the local machine and runs nothing. */
+const fixed = () =>
+  ({
+    on: () => {},
+    start: async () => {},
+    stop: () => {},
+    delivered: () => {},
+    resolve: () => ({
+      target: { machine: "local", viewer: 1, pane: 5, active: 10, label: "shell", gone: false },
+      reason: null,
+      why: null,
+    }),
+  }) as unknown as Poller;
+/** A link whose first `pane send` hangs until `release()`, killed or not, as
+ * a process stuck in the kernel would; the ones after it succeed at once.
+ * `sent` is what each was given. */
+function hanging(opts: Partial<CorgiLinkOptions> = {}) {
+  const sent: string[] = [],
+    lines: string[] = [];
+  let release!: () => void;
+  const hang = new Promise<void>(resolve => (release = resolve)),
+    run = async (_argv: string[], { stdin, signal }: Options): Promise<Result> => {
+      sent.push(stdin!);
+      if (sent.length === 1) await hang;
+      const timedOut = !!signal?.aborted;
+      return { code: timedOut ? null : 0, stdout: "", stderr: "", timedOut };
+    },
+    link = new CorgiLink({ cmd: "/nonexistent/corgi", poller: fixed(), run, deliverMs: 300, log: l => void lines.push(l), ...opts });
+  links.push(link);
+  return { link, sent, lines, release };
+}
+/** What handing `text` over was rejected with, and after how many ms. The
+ * clock starts first: a pause behind the handover must not shorten the time. */
+async function ended(link: CorgiLink, text: string): Promise<{ why: string; ms: number }> {
+  const started = performance.now(),
+    why = await rejection(link.type(text));
+  return { why, ms: performance.now() - started };
+}
+
+test("a text whose time runs out behind a stuck process is given up then, and never sent", async () => {
+  const { link, sent, lines, release } = hanging();
+  expect(await rejection(link.type("dictated stuck"))).toBe("Timeout");
+  const given_up = await ended(link, "dictated late");
+  expect(given_up.why).toBe("NotSent");
+  expect(given_up.ms).toBeGreaterThanOrEqual(290);
+  expect(given_up.ms).toBeLessThan(700);
+  // Logged as its time runs out, while the stuck process still hangs.
+  expect(lines).toEqual([expect.stringMatching(/^delivery: failed ms=\d+ error=NotSent$/)]);
+  release();
+  await until(() => lines.length === 2);
+  await Bun.sleep(50);
+  expect(sent).toEqual(["dictated stuck"]);
+  // Its turn came and went without another line.
+  expect(lines[1]).toMatch(/^delivery: abandoned machine=local pane=5 ms=\d+ code=signal$/);
+  // The next text is typed normally.
+  expect(await link.type("dictated after")).toEqual({ machine: "local", pane: 5, viewer: 1 });
+  expect(sent).toEqual(["dictated stuck", "dictated after"]);
+  expect(lines).toHaveLength(3);
+  expect(lines[2]).toMatch(/^delivery: delivered machine=local pane=5 ms=\d+ code=0$/);
+  expect(lines.join("\n")).not.toContain("dictated");
+});
+
+test("a text whose time ran out while the process was held up is not sent, though its timer comes late", async () => {
+  const { link, sent, lines, release } = hanging();
+  expect(await rejection(link.type("stuck"))).toBe("Timeout");
+  const late = rejection(link.type("late")),
+    until = performance.now() + 400;
+  while (performance.now() < until);
+  // Its turn comes before any timer can run.
+  release();
+  expect(await late).toBe("NotSent");
+  await Bun.sleep(50);
+  expect(sent).toEqual(["stuck"]);
+  expect(lines.map(l => l.replace(/ms=\d+/, "ms=N"))).toEqual([
+    "delivery: abandoned machine=local pane=5 ms=N code=signal",
+    "delivery: failed ms=N error=NotSent",
+  ]);
+});
+
+test("an answer after the bound does not count, also when its process ended by itself", async () => {
+  const sent: string[] = [],
+    lines: string[] = [],
+    run = async (_argv: string[], { stdin }: Options): Promise<Result> => {
+      sent.push(stdin!);
+      // Exited in time, but its pipes stayed open past the bound.
+      if (sent.length === 1) await Bun.sleep(200);
+      return { code: 0, stdout: "", stderr: "", timedOut: false };
+    },
+    link = new CorgiLink({ cmd: "/nonexistent/corgi", poller: fixed(), run, deliverMs: 100, log: l => void lines.push(l) });
+  links.push(link);
+  expect(await rejection(link.type("late answer"))).toBe("Timeout");
+  await until(() => lines.length === 1);
+  expect(lines[0]).toMatch(/^delivery: abandoned machine=local pane=5 ms=\d+ code=0$/);
+  // Not the last successful one: no space joins the next to it.
+  await link.type("next");
+  expect(sent).toEqual(["late answer", "next"]);
+});
+
+test("a text handed over right after an abandoned one waits for the dead process and is still typed in time", async () => {
+  const lines: string[] = [],
+    { link, fake } = make({ ...one, send: { "local:5": { delayMs: 5000 } } }, { log: l => lines.push(l) });
+  await link.watch();
+  expect(await rejection(link.type("stuck"))).toBe("Timeout");
+  fake.set(one);
+  const started = performance.now();
+  expect(await link.type("next")).toEqual({ machine: "local", pane: 5, viewer: 1 });
+  expect(performance.now() - started).toBeLessThan(2400);
+  expect(fake.sends().map(s => s.stdin)).toEqual(["stuck", "next"]);
+  // The abandoned one's line is written once its process is gone, so the next came after that.
+  expect(lines.filter(l => l.startsWith("delivery:")).map(l => l.split(" ")[1])).toEqual(["abandoned", "delivered"]);
+}, 15_000);
+
+test("texts handed over at once behind a stuck process each end at their own bound, and none is sent", async () => {
+  const { link, sent, lines, release } = hanging();
+  expect(await rejection(link.type("stuck"))).toBe("Timeout");
+  const first = [ended(link, "a"), ended(link, "b")];
+  await Bun.sleep(100);
+  const later = ended(link, "c");
+  for (const { why, ms } of await Promise.all([...first, later])) {
+    expect(why).toBe("NotSent");
+    expect(ms).toBeGreaterThanOrEqual(290);
+    expect(ms).toBeLessThan(700);
+  }
+  expect(lines).toHaveLength(3);
+  release();
+  await until(() => lines.length === 4);
+  await Bun.sleep(50);
+  expect(sent).toEqual(["stuck"]);
+  expect(lines).toHaveLength(4);
+});
+
+test("the time of a delivery counts from its handover, in its bound and in the log", async () => {
+  const { link, sent, lines, release } = hanging({ deliverMs: 5000 });
+  const first = link.type("slow"),
+    second = link.type("behind it");
+  await Bun.sleep(200);
+  release();
+  await Promise.all([first, second]);
+  expect(sent).toEqual(["slow", " behind it"]);
+  const ms = lines.map(l => Number(/ ms=(\d+) /.exec(l)![1]));
+  expect(ms).toHaveLength(2);
+  expect(ms[1]).toBeGreaterThanOrEqual(190);
+});
+
+test("closing the link rejects a waiting text at once, logs it once and never sends it", async () => {
+  const { link, sent, lines, release } = hanging({ deliverMs: 5000 });
+  const first = rejection(link.type("stuck")),
+    waiting = ended(link, "waiting");
+  await until(() => sent.length === 1);
+  link.close();
+  const closed = await waiting;
+  expect(closed.why).toBe("NoViewer");
+  expect(closed.ms).toBeLessThan(500);
+  // Behind the same process, a text handed over after the close does not wait either.
+  const after = await ended(link, "after the close");
+  expect(after.why).toBe("NoViewer");
+  expect(after.ms).toBeLessThan(100);
+  expect(lines).toEqual([
+    expect.stringMatching(/^delivery: failed ms=\d+ error=NoViewer$/),
+    expect.stringMatching(/^delivery: failed ms=\d+ error=NoViewer$/),
+  ]);
+  release();
+  expect(await first).toBe("Timeout");
+  await Bun.sleep(50);
+  expect(sent).toEqual(["stuck"]);
+  expect(lines).toHaveLength(3);
+  expect(lines[2]).toStartWith("delivery: abandoned ");
+});
+
+test("a closed link leaves no timer that keeps the process alive", async () => {
+  const module = JSON.stringify(join(import.meta.dir, "../../src/corgi/link.ts")),
+    script = `
+      const { CorgiLink } = await import(${module});
+      const target = { machine: "local", viewer: 1, pane: 5, active: 10, label: "shell", gone: false },
+        poller = { on() {}, start: async () => {}, stop() {}, delivered() {}, resolve: () => ({ target }) },
+        run = (_argv, { signal }) =>
+          new Promise(resolve =>
+            signal.addEventListener("abort", () => resolve({ code: null, stdout: "", stderr: "", timedOut: true })),
+          ),
+        link = new CorgiLink({ cmd: "/nonexistent/corgi", poller, run, deliverMs: 20_000 }),
+        ends = [link.type("sent"), link.type("waiting")].map(p => p.catch(error => error.message));
+      await Bun.sleep(50);
+      link.close();
+      console.log((await Promise.all(ends)).join(" "));
+    `,
+    started = performance.now(),
+    child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+  expect(await new Response(child.stdout).text()).toBe("Timeout NoViewer\n");
+  expect(await child.exited).toBe(0);
+  expect(performance.now() - started).toBeLessThan(8000);
+}, 30_000);
+
+test("a delivery that throws where nothing should is logged once, also after its bound", async () => {
+  const lines: string[] = [],
+    poller = fixed();
+  poller.resolve = () => {
+    throw Error("resolver broke");
+  };
+  const link = new CorgiLink({ cmd: "/nonexistent/corgi", poller, deliverMs: 100, log: l => lines.push(l) });
+  links.push(link);
+  expect(await rejection(link.type("lost to the fault"))).toBe("resolver broke");
+  await Bun.sleep(250);
+  expect(lines).toEqual(["delivery: failed unexpectedly: resolver broke"]);
 });

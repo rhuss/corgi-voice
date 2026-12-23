@@ -69,8 +69,9 @@ export async function startServer(opts: {
     watchers = new Set<Bun.Socket<Conn>>();
   let last: VoiceState | null = null,
     closed = false;
-  /** The state now; a change since the last look goes to every watcher. */
-  const current = (): VoiceState => {
+  /** Takes the state as it is now and returns it. Not a getter: when it
+   * changed since the last call, every watcher is sent the new one. */
+  const refresh = (): VoiceState => {
     const next = stateOf({ session, recorder, pid, now, previous: last });
     if (last && equal(last, next)) return last;
     const changed = last !== null;
@@ -128,7 +129,7 @@ export async function startServer(opts: {
   };
   const refuse = (s: Bun.Socket<Conn>, err: Err) => {
     opts.log?.(`control: refused: ${err}`);
-    answer(s, { ok: false, state: current(), err });
+    answer(s, { ok: false, state: refresh(), err });
   };
   /** Mute or unmute as `m` does; a change of the setting gets its history row. */
   const mute = (s: Bun.Socket<Conn>, muted: boolean) => {
@@ -142,7 +143,7 @@ export async function startServer(opts: {
       opts.log?.(`control: ${row}`);
       session.note(row);
     }
-    answer(s, { ok: true, state: current() });
+    answer(s, { ok: true, state: refresh() });
   };
   const request = (s: Bun.Socket<Conn>, text: string) => {
     let parsed: unknown;
@@ -155,18 +156,18 @@ export async function startServer(opts: {
     const op = (parsed as { op?: unknown }).op;
     switch (typeof op === "string" && (ops as readonly string[]).includes(op) ? (op as Op) : null) {
       case "status":
-        return answer(s, { ok: true, state: current() });
+        return answer(s, { ok: true, state: refresh() });
       case "mute":
         return mute(s, true);
       case "unmute":
         return mute(s, false);
       case "toggle":
         // What the window shows decides: MUTED, also while voice cannot listen, means unmute.
-        return mute(s, current().mode !== "muted");
+        return mute(s, refresh().mode !== "muted");
       case "watch": {
         // The state first: a change it finds goes to the other watchers,
         // and this one gets it once, as its first line.
-        const state = current();
+        const state = refresh();
         watchers.add(s);
         return send(s, line({ ok: true, state }));
       }
@@ -255,13 +256,13 @@ export async function startServer(opts: {
     removeSocket(path);
     throw error;
   }
-  // Every change the window can show reaches the watchers, once each, and
-  // `updated_at` says when it happened, watched or not. Whatever goes wrong
+  // Every change of the state (`VoiceState`) reaches the watchers, once each,
+  // and `updated_at` says when it happened, watched or not. Whatever goes wrong
   // with a watcher stays out of the session's own work.
   const changed = () => {
     if (closed) return;
     try {
-      current();
+      refresh();
     } catch (error) {
       opts.log?.(`control: update failed: ${error instanceof Error ? error.message : String(error)}`);
     }

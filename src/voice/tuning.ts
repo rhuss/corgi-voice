@@ -19,7 +19,7 @@ export class Tuning {
   private readonly shared: Shared;
   private mode: "dictation" | "recording" = "dictation";
   private readonly warn: (text: string) => void;
-  /** Applies nothing: main.ts builds the segmenter with the dictation values and
+  /** Applies nothing: window.ts builds the segmenter with the dictation values and
    * the shared timings, which is the state this starts in. */
   constructor(
     target: Target,

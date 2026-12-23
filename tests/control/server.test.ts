@@ -10,7 +10,7 @@ import { Segmenter } from "../../src/voice/segmenter";
 import { Recorder } from "../../src/voice/recorder";
 import type { VoiceLink } from "../../src/voice/link";
 import type { Tuning } from "../../src/voice/tuning";
-import { muteWhileRecording } from "../../src/main";
+import { muteWhileRecording } from "../../src/window";
 
 const dirs: string[] = [],
   servers: { close(): void }[] = [];
@@ -307,7 +307,7 @@ const idle: VoiceLink = {
   on: () => {},
   close: () => {},
 };
-/** corgi-voice's own session and recorder, wired as main.ts wires them. */
+/** corgi-voice's own session and recorder, wired as window.ts wires them. */
 function real() {
   const dir = mkdtempSync(join(tmpdir(), "cv-ctl-rec-"));
   dirs.push(dir);

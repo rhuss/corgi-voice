@@ -182,3 +182,42 @@ test("an already aborted signal never connects", async () => {
   await Bun.sleep(50);
   expect(opened).toBe(0);
 });
+
+/** A server that sends `text` to whoever asks, as fast as it is read, and keeps the connection open. */
+function sending(text: string): string {
+  const path = socket(),
+    server = Bun.listen<{ left: Uint8Array }>({
+      unix: path,
+      socket: {
+        open: s => void (s.data = { left: new TextEncoder().encode(text) }),
+        data: s => void (s.data.left = s.data.left.subarray(s.write(s.data.left))),
+        drain: s => void (s.data.left = s.data.left.subarray(s.write(s.data.left))),
+      },
+    });
+  cleanups.push(() => server.stop(true));
+  return path;
+}
+/** An answer line of `bytes`, its newline aside. */
+const padded = (bytes: number) => {
+  const line = JSON.stringify({ ok: true, state: { pid: 1 }, pad: "" });
+  return line.replace('"pad":""', `"pad":"${"x".repeat(bytes - line.length)}"`);
+};
+
+test("an answer line over 64 KiB is no answer, whether its newline came or not (005 FR-012)", async () => {
+  const limit = 64 * 1024;
+  expect(await request(sending(padded(limit) + "\n"), "status")).toMatchObject({ ok: true, answer: { state: { pid: 1 } } });
+  for (const [what, line] of [
+    ["complete", padded(limit + 1) + "\n"],
+    ["unfinished", padded(limit + 1)],
+  ]) {
+    const started = performance.now();
+    expect([what, await request(sending(line), "status", { timeoutMs: 5000 })]).toEqual([what, { ok: false, why: "no_answer" }]);
+    // A watch that had its first answer ends too.
+    const seen: number[] = [],
+      path = sending(padded(100) + "\n" + line);
+    expect([what, await watch(path, a => void seen.push(a.state.pid), { timeoutMs: 5000 })]).toEqual([what, "no_answer"]);
+    expect(seen).toEqual([1]);
+    // Said as the limit is passed, not when the time is up.
+    expect(performance.now() - started).toBeLessThan(3000);
+  }
+});

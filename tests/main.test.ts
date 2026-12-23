@@ -1,21 +1,22 @@
 import { test, expect, afterEach } from "bun:test";
-import { chmodSync, closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  cpSync,
+  existsSync,
+  ftruncateSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import {
-  flags,
-  message,
-  quitter,
-  lateMessage,
-  muteWhileRecording,
-  usage,
-  version,
-  main,
-  workingFolder,
-  ownPaneFrom,
-  ending,
-  type Held,
-} from "../src/main";
+import { flags, usage, version, main, workingFolder, start_messages } from "../src/main";
+import { message, quitter, lateMessage, muteWhileRecording, ownPaneFrom, ending, type Held } from "../src/window";
 import * as models from "../src/voice/models";
 import { fakeCorgi } from "./fixtures/corgi";
 import * as paths from "../src/util/paths";
@@ -91,7 +92,7 @@ test("startup failures read as the CLI contract words them", () => {
     "whisper-server's port was taken as it started; start corgi-voice again",
   );
   expect(say("WhisperMissing")).toStartWith("whisper-server not found; install: ");
-  expect(say("TerminalRequired")).toBe("corgi-voice needs a terminal");
+  expect(start_messages.TerminalRequired).toBe("corgi-voice needs a terminal");
 });
 
 test("setup takes the model and the corgi command, and help lists every flag", () => {
@@ -542,6 +543,14 @@ test("a signal after a stop, while a passage is awaited, prints the same line; w
 
 const fixtures = resolve(import.meta.dir, "fixtures"),
   runner = join(fixtures, "run-main.ts");
+/** An empty file of `entry`'s pinned size in the cache of `env`: it counts as installed, so nothing downloads it. */
+function sparse(entry: models.Entry, env: NodeJS.ProcessEnv): void {
+  const file = models.fileOf(entry, env);
+  mkdirSync(dirname(file), { recursive: true });
+  const fd = openSync(file, "w");
+  ftruncateSync(fd, entry.bytes);
+  closeSync(fd);
+}
 /** corgi-voice in a process of its own, with fake tools and private folders,
  * its whisper-server never done loading. With `crash`, an error is thrown in
  * it, outside every catch, once whisper-server has started. `stop` ends what
@@ -562,13 +571,8 @@ function loading(opts: { crash?: boolean } = {}) {
       ...(opts.crash ? { CV_TEST_CRASH_WHEN: log } : {}),
     };
   // A model of the pinned size, so the start gets as far as loading it.
-  const entry = models.catalog[models.default_model],
-    model = models.fileOf(entry, env);
-  mkdirSync(dirname(model), { recursive: true });
+  sparse(models.catalog[models.default_model], env);
   mkdirSync(env.XDG_RUNTIME_DIR, { recursive: true });
-  const fd = openSync(model, "w");
-  ftruncateSync(fd, entry.bytes);
-  closeSync(fd);
   const child = Bun.spawn([process.execPath, runner, "--corgi", fake.cmd], {
     env,
     stdin: "ignore",
@@ -1025,6 +1029,32 @@ test("--trick reads Corgi's lines on stdin and writes its commands on stdout", a
   }
 });
 
+test("--trick skips a line over 1 MiB, says so once on stderr, and goes on (005 FR-013)", async () => {
+  const entry = resolve(import.meta.dir, "../src/main.ts"),
+    dir = mkdtempSync(join(tmpdir(), "cv-trk-")),
+    socket = join(dir, "c.sock"),
+    server = await startServer({ path: socket, session: stubSession(), recorder: stubRecorder(), pid: 7 });
+  try {
+    const child = Bun.spawn([process.execPath, entry, "--trick"], {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { HOME: dir, PATH: process.env.PATH },
+      }),
+      long = JSON.stringify({ event: "ui.press", action: "x".repeat(1024 * 1024) }) + "\n";
+    child.stdin.write(long + long + JSON.stringify({ event: "ready", version: 2, config: { socket }, kv: {} }) + "\n");
+    child.stdin.flush();
+    const { value } = await child.stdout.getReader().read();
+    expect(JSON.parse(new TextDecoder().decode(value))).toMatchObject({ op: "ui.set", key: "voice" });
+    child.stdin.end();
+    expect(await child.exited).toBe(0);
+    expect(await new Response(child.stderr).text()).toBe("corgi-voice trick: skipped a line from Corgi over 1 MiB\n");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /** Runs `main(["--install-trick"])` without a terminal, with `env` set on process.env. */
 async function installing(env: Record<string, string>) {
   const saved = Object.keys(env).map(k => [k, process.env[k]] as const),
@@ -1074,4 +1104,189 @@ test("--install-trick into a folder it cannot write says why and exits 1 (FR-012
     chmodSync(locked, 0o700);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** A process of its own that runs `argv` in private folders, with the model
+ * and the speech filter in place so that nothing is downloaded, no tools on
+ * PATH, and a control server to talk to when `serve` says so; it closes once
+ * the process has printed a line, which ends a watch. */
+async function alone(argv: string[], opts: { serve?: boolean; env?: Record<string, string> } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "cv-lo-")),
+    env: Record<string, string> = {
+      PATH: "/usr/bin:/bin",
+      HOME: dir,
+      XDG_RUNTIME_DIR: join(dir, "r"),
+      XDG_STATE_HOME: join(dir, "s"),
+      XDG_CONFIG_HOME: join(dir, "f"),
+      XDG_CACHE_HOME: join(dir, "c"),
+      XDG_DATA_HOME: join(dir, "d"),
+      TMPDIR: join(dir, "t"),
+      CORGI_TRICKS_DIR: join(dir, "tricks"),
+      ...opts.env,
+    };
+  dirs.push(dir);
+  mkdirSync(env.XDG_RUNTIME_DIR);
+  mkdirSync(env.TMPDIR);
+  for (const entry of [models.catalog[models.default_model], models.filter]) sparse(entry, env);
+  // Never the shared fallback, where a real corgi-voice may listen.
+  const socket = paths.socketPath(env);
+  expect(paths.socketMoved(socket, env)).toBe(false);
+  const server = opts.serve
+    ? await startServer({ path: socket, session: stubSession(), recorder: stubRecorder(), pid: 4242 })
+    : null;
+  try {
+    const child = Bun.spawn([process.execPath, ...argv], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" }),
+      err = new Response(child.stderr).text(),
+      decoder = new TextDecoder();
+    let out = "";
+    for await (const chunk of child.stdout) {
+      out += decoder.decode(chunk, { stream: true });
+      if (out.includes("\n")) server?.close();
+    }
+    return { code: await child.exited, out, err: await err, env };
+  } finally {
+    server?.close();
+  }
+}
+
+test("started through a link, as the command on PATH is, corgi-voice finds its modules (US2 scenario 4)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cv-link-")),
+    link = join(dir, "corgi-voice");
+  dirs.push(dir);
+  symlinkSync(resolve(import.meta.dir, "../src/main.ts"), link);
+  const status = await alone([link, "--status"]);
+  expect([status.code, status.out, status.err]).toEqual([3, "", "corgi-voice is not running\n"]);
+  const setup = await alone([link, "--setup", "--corgi", "corgi-not-there"]);
+  expect([setup.code, setup.err]).toEqual([1, ""]);
+  expect(setup.out).toContain("[missing] corgi: ");
+  expect(setup.out).toContain("Voice is not ready yet");
+  expect(setup.out).not.toContain("downloading");
+});
+
+/** The files of corgi-voice a start with `args` loads, and its exit status. */
+async function loads(args: string[], opts: { serve?: boolean } = {}): Promise<{ code: number; files: string[] }> {
+  const dir = mkdtempSync(join(tmpdir(), "cv-list-")),
+    list = join(dir, "loaded.json");
+  dirs.push(dir);
+  const { code } = await alone([join(fixtures, "loaded.ts"), ...args], { ...opts, env: { CV_TEST_LOADED: list } });
+  return { code, files: JSON.parse(readFileSync(list, "utf8")) };
+}
+/** All a light command may load (specs/005-code-health-cluster/contracts/light-commands.md). */
+const light = [
+  "package.json",
+  "src/main.ts",
+  "src/control/client.ts",
+  "src/control/server.ts",
+  "src/control/state.ts",
+  "src/trick/install.ts",
+  "src/trick/item.ts",
+  "src/trick/trick.ts",
+  "src/util/errors.ts",
+  "src/util/lines.ts",
+  "src/util/paths.ts",
+  "src/util/text.ts",
+  "src/voice/models.ts",
+];
+for (const [status, serve, ...args] of [
+  [0, false, "--help"],
+  [0, false, "-h"],
+  [2, false, "--bogus"],
+  [0, true, "--mute"],
+  [0, true, "--unmute"],
+  [0, true, "--toggle-mute"],
+  [0, true, "--status"],
+  [0, true, "--status", "--json"],
+  [0, true, "--watch"],
+  [0, true, "--watch", "--json"],
+  [0, false, "--trick"],
+  [0, false, "--install-trick"],
+] as [number, boolean, ...string[]][])
+  test(`corgi-voice ${args.join(" ")} loads only the light modules (FR-006)`, async () => {
+    const { code, files } = await loads(args, { serve });
+    expect(code).toBe(status);
+    expect(files).toContain("src/main.ts");
+    expect(files.filter(f => !light.includes(f))).toEqual([]);
+  });
+
+test("--setup loads only what it needs, not the window", async () => {
+  const { code, files } = await loads(["--setup", "--corgi", "corgi-not-there"]);
+  expect(code).toBe(1);
+  expect(files).toContain("src/voice/setup.ts");
+  expect(files).not.toContain("src/window.ts");
+  expect(files).not.toContain("src/ui/ui.ts");
+});
+
+test("the window loads only when it is to open, and the check would see it", async () => {
+  const { code, files } = await loads(["--corgi", "corgi-not-there"]);
+  expect(code).toBe(1);
+  expect(files).toContain("src/window.ts");
+  expect(files.filter(f => !light.includes(f))).toContain("src/ui/ui.ts");
+});
+
+/** A copy of corgi-voice with `text` in its `file`; returns its `loaded.ts`. */
+function broken(file: string, text: string): string {
+  const copy = mkdtempSync(join(tmpdir(), "cv-copy-")),
+    root = resolve(import.meta.dir, ".."),
+    entry = join(copy, "tests", "fixtures", "loaded.ts");
+  dirs.push(copy);
+  cpSync(join(root, "src"), join(copy, "src"), { recursive: true });
+  cpSync(join(root, "package.json"), join(copy, "package.json"));
+  cpSync(join(fixtures, "loaded.ts"), entry);
+  writeFileSync(join(copy, file), text);
+  return entry;
+}
+
+test("a window that cannot be loaded is one line and status 1, before anything is taken over", async () => {
+  const entry = broken("src/window.ts", 'throw Error("half an update\\nand its second line");\n'),
+    state = mkdtempSync(join(tmpdir(), "cv-state-"));
+  dirs.push(state);
+  // The in-Corgi voice mode's settings, which the window would take over.
+  const old = paths.oldSettingsFile({ XDG_STATE_HOME: state });
+  mkdirSync(dirname(old), { recursive: true });
+  writeFileSync(old, JSON.stringify({ threshold: 30 }));
+  const { code, out, err, env } = await alone([entry, "--verbose"], {
+    env: { XDG_STATE_HOME: state, CV_TEST_LOADED: join(state, "loaded.json") },
+  });
+  expect([code, out, err]).toEqual([1, "", "corgi-voice: cannot load the window: half an update\n"]);
+  for (const file of [paths.lockFile(env), paths.settingsFile(env), paths.logFile(env)])
+    expect([file, existsSync(file)]).toEqual([file, false]);
+  expect(readFileSync(old, "utf8")).toBe(JSON.stringify({ threshold: 30 }));
+});
+
+test("a setup that cannot be loaded is one line and status 1", async () => {
+  const entry = broken("src/voice/setup.ts", 'throw Error("half an update");\n'),
+    { code, out, err } = await alone([entry, "--setup"], { env: { CV_TEST_LOADED: join(dirname(entry), "loaded.json") } });
+  expect([code, out, err]).toEqual([1, "", "corgi-voice: cannot load setup: half an update\n"]);
+});
+
+test("a file that does not parse is named with its line, also when it is not the window itself", async () => {
+  // One error, and several, which Bun reports in another way.
+  for (const [text, why] of [
+    ["\nconst a = ;\n", "Unexpected ;"],
+    ["const a = 1;\nconst a = 2;\nconst b = 1;\nconst b = 2;\n", '"a" has already been declared'],
+  ]) {
+    const entry = broken("src/voice/segmenter.ts", text),
+      { code, out, err } = await alone([entry], { env: { CV_TEST_LOADED: join(dirname(entry), "loaded.json") } });
+    expect([code, out]).toEqual([1, ""]);
+    expect(err).toStartWith(`corgi-voice: cannot load the window: ${why} (`);
+    expect(err).toEndWith("/src/voice/segmenter.ts:2)\n");
+    expect(err.split("\n")).toHaveLength(2);
+  }
+});
+
+test("without a terminal corgi-voice says so and exits 1", async () => {
+  const { code, out, err } = await alone([resolve(import.meta.dir, "../src/main.ts")]);
+  expect([code, out, err]).toEqual([1, "", "corgi-voice: corgi-voice needs a terminal\n"]);
+});
+
+test("--setup hands its --model and --corgi on", async () => {
+  const cache = mkdtempSync(join(tmpdir(), "cv-cache-")),
+    env = { XDG_CACHE_HOME: cache };
+  dirs.push(cache);
+  // In place already, so nothing is downloaded.
+  sparse(models.catalog["tiny.en"], env);
+  const { out } = await alone([resolve(import.meta.dir, "../src/main.ts"), "--setup", "--model", "tiny.en", "--corgi", "corgi-not-there"], { env });
+  expect(out).toContain("[ok] model tiny.en ");
+  expect(out).toContain('"corgi-not-there"');
+  expect(out).not.toContain("downloading");
 });

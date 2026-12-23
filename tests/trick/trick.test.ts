@@ -1,7 +1,7 @@
 import { test, expect, afterEach } from "bun:test";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { runTrick, retry_ms, type TrickIo } from "../../src/trick/trick";
+import { runTrick, lines, retry_ms, type TrickIo } from "../../src/trick/trick";
 import { cleanup, fakeCorgi, folder, later, serve, until } from "./helpers";
 
 afterEach(cleanup);
@@ -504,4 +504,31 @@ test("two tricks on one corgi-voice each keep their own item, and one press togg
   expect([a.corgi.out.length, b.corgi.out.length]).toEqual([2, 2]);
   expect([a.corgi.last(), b.corgi.last()]).toEqual([note("faint", "toggle-2"), note("faint", "toggle-2")]);
   expect([session.sets, session.events]).toEqual([[true], ["muted from outside"]]);
+});
+
+/** `chunks` as standard input. */
+const stdin = (...chunks: string[]) =>
+  new ReadableStream<Uint8Array>({
+    start(c) {
+      for (const chunk of chunks) c.enqueue(new TextEncoder().encode(chunk));
+      c.close();
+    },
+  });
+
+test("input lines arrive whole, also the last one without a newline", async () => {
+  expect(await Array.fromAsync(lines(stdin("a\nb", "c\n\nlast")))).toEqual(["a", "bc", "", "last"]);
+  expect(await Array.fromAsync(lines(stdin("a\n")))).toEqual(["a"]);
+});
+
+test("a line from Corgi over 1 MiB is skipped, said once, and the lines after it work (005 FR-013)", async () => {
+  const mib = 1024 * 1024,
+    long = "x".repeat(mib + 1);
+  let said = 0;
+  const got = await Array.fromAsync(lines(stdin(`before\n${long}`, "xx\nbetween\n", `${long}\nafter\n${long}`), () => void said++));
+  expect(got).toEqual(["before", "between", "after"]);
+  // Three of them, one report.
+  expect(said).toBe(1);
+  // Exactly the limit is still a line.
+  const whole = await Array.fromAsync(lines(stdin("y".repeat(mib) + "\n"), () => void said++));
+  expect([whole.length, whole[0].length, said]).toEqual([1, mib, 1]);
 });

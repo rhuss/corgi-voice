@@ -28,6 +28,17 @@ test("no file under src/ imports from outside the repository", () => {
     }
 });
 
+test("modules load on demand only in src/main.ts, before setup or the window starts (005 FR-008)", () => {
+  const found = sources.flatMap(file =>
+    [...readFileSync(file, "utf8").matchAll(/\bimport\s*\(([^)]*)\)/g)].map(m => [relative(src, file), m[1]]),
+  );
+  expect(found).toEqual([
+    ["main.ts", '"./voice/setup"'],
+    ["main.ts", '"./window"'],
+  ]);
+  for (const file of sources) expect([relative(src, file), /\brequire\s*\(/.test(readFileSync(file, "utf8"))]).toEqual([relative(src, file), false]);
+});
+
 test("package.json has no runtime dependencies", () => {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   expect(pkg.dependencies ?? {}).toEqual({});

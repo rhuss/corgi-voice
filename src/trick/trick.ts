@@ -8,6 +8,7 @@ import { request, watch, type Outcome } from "../control/client";
 import type { Answer } from "../control/server";
 import type { VoiceState } from "../control/state";
 import * as paths from "../util/paths";
+import { LineSplitter } from "../util/lines";
 import { item, sameItem, type Item } from "./item";
 
 type Env = NodeJS.ProcessEnv;
@@ -16,6 +17,11 @@ export const key = "voice",
   slot = "voice";
 /** How long the trick waits before connecting again. */
 export const retry_ms = 2000;
+/** The longest line taken from Corgi, in bytes. Far above any event: it
+ * bounds the memory a line costs. */
+const max_event = 1024 * 1024;
+/** Starts every diagnostic line. */
+const prefix = "corgi-voice trick: ";
 
 export type TrickIo = {
   /** Corgi's lines, without their newlines; the trick ends with them. */
@@ -36,7 +42,7 @@ export async function runTrick(io: TrickIo): Promise<number> {
   const stop = new AbortController(),
     retryMs = io.retryMs ?? retry_ms,
     socketPath = io.socketPath ?? paths.socketPath,
-    say = (message: string) => io.log(`corgi-voice trick: ${message}`),
+    say = (message: string) => io.log(`${prefix}${message}`),
     /** The error kinds Corgi answered with, each logged once. */
     refusals = new Set<string>();
   let started = false,
@@ -160,19 +166,21 @@ export async function runTrick(io: TrickIo): Promise<number> {
   }
   return 0;
 }
-/** The lines of `stream` (standard input), without their newlines. */
-export async function* lines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const decoder = new TextDecoder();
-  let buf = "";
-  for await (const chunk of stream) {
-    buf += decoder.decode(chunk, { stream: true });
-    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
-      yield buf.slice(0, i);
-      buf = buf.slice(i + 1);
+/** The lines of `stream` (standard input), without their newlines. One over
+ * `max_event` is skipped; `log` gets a diagnostic line for the first of them only. */
+export async function* lines(stream: ReadableStream<Uint8Array>, log?: (line: string) => void): AsyncGenerator<string> {
+  const splitter = new LineSplitter(max_event);
+  let said = false;
+  for await (const chunk of stream)
+    for (const line of splitter.push(chunk)) {
+      if (line !== null) yield line;
+      else if (!said) {
+        said = true;
+        log?.(`${prefix}skipped a line from Corgi over ${max_event / 1024 / 1024} MiB`);
+      }
     }
-  }
-  buf += decoder.decode();
-  if (buf) yield buf;
+  const last = splitter.end();
+  if (last !== null) yield last;
 }
 /** Waits `ms`, or less when `signal` aborts. */
 function pause(ms: number, signal: AbortSignal): Promise<void> {

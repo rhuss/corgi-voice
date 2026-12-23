@@ -371,7 +371,8 @@ That end includes the filter's padding, so compare it with `kept=` and `pad=` ra
 To report it, `--verbose` asks Whisper for subtitles instead of plain text, as their cues carry the segment times.
 If sentence endings are lost with music or a raised threshold, lengthen post-roll or pick "whole pause", and compare these values with the utterance's duration.
 
-The log also has one `delivery:` line per `corgi pane send`: whether it was delivered, failed or abandoned at the 2 second bound, the machine and pane, the time it took, the exit code, and the first line of what `corgi` said when it failed.
+The log also has one `delivery:` line per text handed over for typing: whether it was delivered, failed or abandoned at the 2 second bound, the machine and pane, the time it took from the handover, the exit code, and the first line of what `corgi` said when it failed.
+A text whose 2 seconds ran out while it still waited for the one before it is given up and never sent: its line says `failed` with `error=NotSent`, and its row in the window "not sent in time".
 The dictated text itself is never logged.
 A machine, or `corgi machine list`, that stops answering is logged once per distinct failure, and once when it answers again.
 

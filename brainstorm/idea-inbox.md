@@ -11,24 +11,6 @@ Ideas captured from code reviews for future brainstorming.
 
 > No current path throws there, but a future change could silently stop dictation.
 
-### single-delivery-bound
-
-- **Source**: deep-review
-- **Date**: 2026-11-20
-- **Reference**: 001-corgi-voice-extraction
-- **Summary**: One delivery is bounded three times (link timer, subprocess timeout, session safety net).
-
-> Only the link's bound abandons the process; the others obscure which timer decides.
-
-### one-ui-update-model
-
-- **Source**: deep-review
-- **Date**: 2026-11-20
-- **Reference**: 001-corgi-voice-extraction
-- **Summary**: The session keeps change listeners nobody subscribes to while the window repaints on a 20 Hz timer.
-
-> Two update models; pick one (events plus a meter tick, or the timer alone).
-
 ### whisper-server-no-auth
 
 - **Source**: deep-review
@@ -146,24 +128,6 @@ Ideas captured from code reviews for future brainstorming.
 
 > Each layer is tested on its own; one end-to-end test would pin the walkthrough scenario.
 
-### slim-control-entry
-
-- **Source**: deep-review
-- **Date**: 2026-11-21
-- **Reference**: 003-control-channel
-- **Summary**: A control command (`--toggle-mute`, `--status`) loads every window module before it reaches the control branch in main.ts.
-
-> Import cost is the largest controllable part of FR-009's 200 ms spawn-to-exit budget and grows with each window feature; lazy imports or a slim control entry would keep it flat.
-
-### control-current-is-broadcast
-
-- **Source**: deep-review
-- **Date**: 2026-11-21
-- **Reference**: 003-control-channel
-- **Summary**: `current()` in the control server reads like a getter but is the broadcast to watchers; toggle calls it twice.
-
-> A later harmless-looking call would emit watcher lines from unexpected places; a name like `refresh()` would say what it does.
-
 ### tmp-fallback-squatting
 
 - **Source**: deep-review
@@ -173,15 +137,6 @@ Ideas captured from code reviews for future brainstorming.
 
 > Fails closed and is safe; a README note or a less predictable name derived the same way by server and client would help.
 
-### trick-stdin-line-cap
-
-- **Source**: deep-review
-- **Date**: 2026-11-22
-- **Reference**: 004-sidebar-voice-icon
-- **Summary**: The trick's `lines()` buffers standard input without a cap, unlike the control client's `max_answer`.
-
-> Only the trusted Corgi daemon writes there and its pipe is bounded, so it is not exploitable; a shared line splitter with a cap in `src/util/` would make both readers behave alike.
-
 ### install-from-worktree-path
 
 - **Source**: deep-review
@@ -190,3 +145,30 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: `--install-trick` pins the realpath of the `main.ts` it ran from, so an install from a temporary checkout or worktree breaks once that folder is removed.
 
 > Printing the written command after the install, or warning on a `/worktrees/` path, would make the pinned path visible.
+
+### bun-reads-current-folder
+
+- **Source**: deep-review
+- **Date**: 2026-12-22
+- **Reference**: 005-code-health-cluster
+- **Summary**: The `#!/usr/bin/env bun` start lets Bun read `bunfig.toml` and `.env` from the folder corgi-voice is started in: a `preload` there runs before corgi-voice, and `.env` can set `CORGI_APP_EXE`.
+
+> Started inside an untrusted clone, it runs that clone's code. Shown with a planted `bunfig.toml`; `env -S bun --no-env-file --config=/dev/null` stopped it, and the trick's manifest command would need the same flags.
+
+### quit-outruns-sigkill
+
+- **Source**: deep-review
+- **Date**: 2026-12-22
+- **Reference**: 005-code-health-cluster
+- **Summary**: On quit nothing waits for the `pane send` in flight: corgi-voice can end before the SIGKILL that follows its SIGTERM after 200 ms, and before that delivery is logged.
+
+> A `corgi` that ignores SIGTERM then still types the text after the window is gone. A wait of at most 300 ms in the cleanup, next to whisper-server's, would close it.
+
+### list-poll-timeouts
+
+- **Source**: walkthrough
+- **Date**: 2026-12-23
+- **Reference**: 005-code-health-cluster (RUNBOOK step 1)
+- **Summary**: `corgi list --json` returns 1.6 MB, and on a busy machine it takes longer than the poller's 1.5 s bound; the window then loses its target, and what is said meanwhile is discarded or fails.
+
+> Older than 005, which does not change the polling. On 2026-12-22 one window lost the local Corgi 22 times between 21:57 and 23:41; a call took up to 1.0 s when timed by hand. 1.35 MB of the reply is `conversations`, which the poller does not need. Options: a smaller query, if Corgi offers or takes one, or a longer bound, which has to stay below the 2 s freshness of 001 FR-007 or change it.

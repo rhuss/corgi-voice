@@ -2,14 +2,14 @@ import { test, expect, afterEach, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { VoiceSession, max_queued, safety_ms } from "../../src/voice/session";
+import { VoiceSession, max_queued } from "../../src/voice/session";
 import { Segmenter } from "../../src/voice/segmenter";
 import { Recorder, stop_wait_ms } from "../../src/voice/recorder";
-import { Events, deadline_ms, type Seen, type VoiceLink } from "../../src/voice/link";
+import { Events, type Seen, type VoiceLink } from "../../src/voice/link";
 import { Tuning as RealTuning, type Tuning } from "../../src/voice/tuning";
 import { shapes, concat, music, silence, tone } from "../fixtures/voice/make_pcm";
 import * as level from "../../src/voice/level";
-import { muteWhileRecording } from "../../src/main";
+import { muteWhileRecording } from "../../src/window";
 
 /** What the link reports: a viewer on `focus`, or none attached. */
 const seen = (viewer: boolean, focus: string | null): Seen => ({
@@ -78,11 +78,15 @@ class FakeWhisper {
     this.crash = fn;
   }
 }
+/** What `type()` gives when no answer came within `ms`, as CorgiLink does at its bound. */
+const timedOut = async (ms: number): Promise<never> => {
+  await Bun.sleep(ms);
+  throw Error("Timeout");
+};
 function session(
   script: string[],
   opts: {
     link?: FakeLink;
-    timeout?: number;
     recorder?: Recorder;
     log?: (line: string) => void;
     now?: () => number;
@@ -98,7 +102,6 @@ function session(
       transcriber: whisper,
       segmenter,
       now,
-      deliverTimeoutMs: opts.timeout ?? 2000,
       recorder: opts.recorder,
       log: opts.log,
     });
@@ -160,17 +163,17 @@ test("speech being heard keeps the link attentive; muted speech does not", async
   expect(link.attends).toBeGreaterThan(10);
 });
 
-test("a delivery that never returns fails at the bound without holding up the next", async () => {
+test("a delivery the link gives up at its bound fails, and the next goes on", async () => {
   const link = new FakeLink();
   let first = true;
   link.reply = () => {
     if (first) {
       first = false;
-      return new Promise(() => {});
+      return timedOut(300);
     }
     return Promise.resolve({ machine: "local", pane: 1, viewer: 1 });
   };
-  const { s, whisper } = session(["stuck", "next one please"], { link, timeout: 300 });
+  const { s, whisper } = session(["stuck", "next one please"], { link });
   await s.start();
   speak(s);
   await until(() => s.history[0]?.status === "delivering");
@@ -275,8 +278,8 @@ test("a Whisper that falls behind is not handed more than four recordings", asyn
 
 test("a Corgi that is slow to take text is not handed more than four utterances", async () => {
   const link = new FakeLink();
-  link.reply = () => new Promise(() => {});
-  const { s } = session(["a", "b", "c", "d", "e", "f"], { link, timeout: 200 });
+  link.reply = () => timedOut(200);
+  const { s } = session(["a", "b", "c", "d", "e", "f"], { link });
   await s.start();
   for (let i = 0; i < 6; i++) speak(s);
   await until(() => s.history[0]?.status === "delivering");
@@ -640,8 +643,8 @@ test("speech dropped when its machine stops answering names the machine", async 
 test("a recorded passage whose typing gets no answer may have been typed", async () => {
   const { recorder: r, path } = recorder(),
     link = new FakeLink(),
-    { s } = session(["slow to answer"], { link, recorder: r, timeout: 30 });
-  link.reply = () => new Promise(() => {});
+    { s } = session(["slow to answer"], { link, recorder: r });
+  link.reply = () => timedOut(30);
   await s.start();
   r.start(path);
   speak(s);
@@ -928,12 +931,6 @@ test("reasons from the link show in the history as they are", async () => {
   expect(s.history[4].reason).toBe("no viewer attached");
 });
 
-test("the session's safety net lies above the link's delivery bound, which decides", () => {
-  expect(deadline_ms).toBe(2000);
-  expect(safety_ms).toBe(2500);
-  expect(safety_ms).toBeGreaterThan(deadline_ms);
-});
-
 test("something thrown where nothing should be fails that utterance alone, is logged, and the next goes on", async () => {
   const lines: string[] = [],
     { s, whisper, link } = session(["first", "second", "third"], { log: line => lines.push(line) });
@@ -967,23 +964,47 @@ test("something thrown where nothing should be fails that utterance alone, is lo
   ]);
 });
 
-test("the session's own delivery bound is a 2.5 s safety net", async () => {
-  const link = new FakeLink();
-  link.reply = () => new Promise(() => {});
-  const s = new VoiceSession({
-    link,
-    transcriber: new FakeWhisper(["slow"]),
-    segmenter: new Segmenter({ threshold: 44, timing: { silence: 0.5 }, now: () => performance.now() }),
-    now: () => performance.now(),
-  });
+test("the session waits for the link however long it takes, with no bound of its own (005 FR-004)", async () => {
+  const { s, link } = session(["slow"]);
+  link.reply = async () => {
+    await Bun.sleep(2700);
+    return { machine: "local", pane: 1, viewer: 1 };
+  };
   await s.start();
   speak(s);
   await until(() => s.history[0]?.status === "delivering");
-  const started = performance.now();
-  await until(() => s.history[0]?.status === "failed", 4000);
-  expect(performance.now() - started).toBeGreaterThanOrEqual(2400);
-  expect(s.history[0].reason).toBe("no answer in time; may have been typed");
-  s.close();
+  await until(() => s.history[0].status !== "delivering", 10_000);
+  expect(s.history[0]).toMatchObject({ status: "delivered", reason: null });
+}, 15_000);
+
+test("a text that was never sent fails with that, and does not say it may have been typed", async () => {
+  const { s, link } = session(["too late", "in time"]);
+  link.reply = async () => {
+    throw Error("NotSent");
+  };
+  await s.start();
+  speak(s);
+  await until(() => s.history[0]?.status === "failed");
+  expect(s.history[0]).toMatchObject({ reason: "not sent in time", maybe_typed: false });
+  // The next text goes on as usual.
+  link.reply = async () => ({ machine: "local", pane: 1, viewer: 1 });
+  speak(s);
+  await until(() => s.history[1]?.status === "delivered");
+  expect(link.calls.map(c => c.value)).toEqual(["too late", "in time"]);
+});
+
+test("a recorded passage that was never sent is kept as recorded, with that reason", async () => {
+  const { recorder: r, path } = recorder(),
+    { s, link } = session(["written all the same"], { recorder: r });
+  link.reply = async () => {
+    throw Error("NotSent");
+  };
+  await s.start();
+  r.start(path);
+  speak(s);
+  await until(() => s.history[0]?.status === "recorded");
+  expect(s.history[0]).toMatchObject({ reason: "not sent in time", maybe_typed: false });
+  expect(transcript(path)).toBe("written all the same\n");
 });
 
 test("a passage that is only a sound marker is neither written, shown nor typed", async () => {
@@ -1306,7 +1327,7 @@ test("unmuting waits for a voice that can listen, but restoring the earlier stat
 /** A session and recorder on one clock that moves 20 ms with each frame, as
  * live audio does. `tuned` wires the real values: dictation 44 and 2.5 s,
  * the recording 20 and 1 s with a 10 s cap. `muting` mutes dictation while a
- * recording runs and restores it at the stop, as main.ts does. */
+ * recording runs and restores it at the stop, as window.ts does. */
 function clocked(script: string[], opts: { tuned?: boolean; muting?: boolean } = {}) {
   let clock = 1_000_000,
     real: RealTuning | null = null,

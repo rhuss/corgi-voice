@@ -1141,7 +1141,12 @@ export async function run(ui: VoiceUi, stop: Promise<void>, taken: (restore: () 
     process.stdin.on("data", onData);
     process.stdout.on("resize", onResize);
     screen.enter();
-    // 20 Hz, the meter's rate; unchanged rows are not written.
+    // 20 Hz, the meter's rate; unchanged rows are not written. A timer, and
+    // not the session's `change` events: the microphone's level moves with
+    // every frame, so nearly every tick has something to draw, and a gauge's
+    // progress, the clocks, the microphone list and the filter switch change
+    // without an event. Those events are for the control channel, which
+    // passes them on to `--watch` and the sidebar icon.
     timer = setInterval(paint, 50);
     paint();
     await stop;

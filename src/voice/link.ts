@@ -24,10 +24,14 @@ export type LinkEvents = {
 /**
  * The session's link to Corgi. `watch()` starts it and resolves with the
  * first view of the target; every later change comes as a `viewer` event.
- * `type()` rejects with `Error("Timeout")` when the delivery was abandoned at
- * its bound, `Error("VoicePane")` when the target is the pane corgi-voice
- * runs in, `Error("NoViewer")` when there is no target, or `Error(reason)`
- * with a short reason from `reasonFor()`.
+ * `type()` always settles within `deadline_ms` of the call: nobody else needs
+ * to bound a delivery. It rejects with `Error("Timeout")` when the text was
+ * sent and no answer came in time, so it may have been typed;
+ * `Error("NotSent")` when its time ran out while it waited, so it was not
+ * typed and never will be; `Error("NoViewer")` when there is no target, or
+ * the link closed before the text was sent; `Error("VoicePane")` when the
+ * target is the pane corgi-voice runs in; or `Error(reason)` with a short
+ * reason from `reasonFor()`.
  */
 export interface VoiceLink {
   watch(): Promise<Seen>;
@@ -48,18 +52,7 @@ export class Events {
     for (const fn of this.listeners) fn(state);
   }
 }
-/** The delivery bound (FR-012), and the one that decides: at it CorgiLink
- * rejects the delivery as abandoned and kills its `pane send`. Nothing else
- * ends a delivery earlier; the session's `safety_ms` is only a net under it. */
+/** The delivery bound (FR-012), from the handover on, and the only one: at it
+ * CorgiLink rejects the delivery, and kills its `pane send` or, when that has
+ * not started, never sends it. */
 export const deadline_ms = 2000;
-
-/** Rejects with `Timeout` when `promise` takes longer than `ms`. */
-export function bounded<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(Error("Timeout")), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}

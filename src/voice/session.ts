@@ -1,9 +1,8 @@
 //! corgi-voice's pipeline: microphone frames become utterances, Whisper's
 //! text is cleaned and classified, and one delivery at a time goes to Corgi.
-//! The link (CorgiLink) holds each delivery to 2 s, and its bound is the one
-//! that decides; the session's own, a little later, is only a net under a
-//! link that never settles. Mute lives here alone: nothing about it goes to
-//! Corgi.
+//! The link (CorgiLink) holds each delivery to 2 s, and only the link does:
+//! the session waits for what `type()` settles with. Mute lives here alone:
+//! nothing about it goes to Corgi.
 import * as wav from "./wav";
 import * as text from "./text";
 import * as level from "./level";
@@ -11,7 +10,7 @@ import * as gauge from "./gauge";
 import * as whisper from "./whisper";
 import * as errors from "../util/errors";
 import { no_answer } from "../corgi/errors";
-import { bounded, type Seen, type VoiceLink } from "./link";
+import type { Seen, VoiceLink } from "./link";
 import type { Segmenter, Segment } from "./segmenter";
 import type { MicProblem } from "./capture";
 import type { Recorder, Recording } from "./recorder";
@@ -102,6 +101,8 @@ export function reason(error: unknown): string {
       return "focused pane is the voice pane";
     case "Timeout":
       return "timed out";
+    case "NotSent":
+      return "not sent in time";
     case "ServerDown":
       return "server crashed";
     case "ServerRestarting":
@@ -121,11 +122,6 @@ const max_backlog = 4;
  * that a passage is left out, and the recording says so, rather than memory
  * growing for as long as Whisper stays behind. */
 export const max_queued = 30;
-/** The session's own bound around a delivery. It decides nothing while the
- * link works: CorgiLink rejects a delivery at `deadline_ms` (2 s) and kills
- * its process. This one, later, only ends the wait for a link that never
- * settles, so one stuck call cannot hold the deliveries after it for good. */
-export const safety_ms = 2500;
 
 export class VoiceSession {
   history: Utterance[] = [];
@@ -169,8 +165,6 @@ export class VoiceSession {
       transcriber: Transcriber;
       segmenter: Segmenter;
       now: () => number;
-      /** The session's safety bound around a delivery; 2.5 s by default. */
-      deliverTimeoutMs?: number;
       log?: (line: string) => void;
       /** Takes the passages of a transcript recording. */
       recorder?: Recorder;
@@ -481,7 +475,7 @@ export class VoiceSession {
     this.changed();
     const started = this.deps.now();
     try {
-      await bounded(this.deps.link.type(u.text!), this.deps.deliverTimeoutMs ?? safety_ms);
+      await this.deps.link.type(u.text!);
       u.timings.deliver_ms = this.deps.now() - started;
       this.finish(u, "delivered", null);
     } catch (error) {

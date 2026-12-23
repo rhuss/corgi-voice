@@ -618,7 +618,7 @@ afterEach(() => {
   for (const r of recorders.splice(0)) r.finish();
   for (const d of folders.splice(0)) rmSync(d, { recursive: true, force: true });
 });
-/** A voice window that records into a fresh folder, as main.ts wires it. */
+/** A voice window that records into a fresh folder, as window.ts wires it. */
 function recording(opts: Partial<Options> = {}, real?: Tuning) {
   const folder = mkdtempSync(join(tmpdir(), "corgi-ui-")),
     tuning = real ?? ({ pause_break: 2, begin: () => {}, end: () => {} } as unknown as Tuning),

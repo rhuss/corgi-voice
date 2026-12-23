@@ -2,6 +2,7 @@
 //! `--status`, `--watch` and the rest: one request, its answer, or a stream
 //! of states for a watch. No answer within the timeout (connect and first
 //! answer together) is no answer; a watch then runs as long as corgi-voice.
+import { LineSplitter } from "../util/lines";
 import { max_line, type Answer, type Op } from "./server";
 
 /** How long a command waits for corgi-voice to connect and answer. */
@@ -9,7 +10,7 @@ export const timeout_ms = 1000;
 
 export type Outcome = { ok: true; answer: Answer } | { ok: false; why: "not_running" | "no_answer" };
 type End = "done" | "closed" | "not_running" | "no_answer";
-/** The longest answer line taken: a state is a few hundred bytes. */
+/** The longest answer line taken, in bytes: a state is a few hundred. */
 const max_answer = 16 * max_line;
 /** Whether `value` looks like an answer: `ok` and a `state` object. */
 function isAnswer(value: unknown): value is Answer {
@@ -61,10 +62,9 @@ function converse(
 ): Promise<End> {
   if (signal?.aborted) return Promise.resolve("closed");
   return new Promise<End>(resolve => {
-    const decoder = new TextDecoder();
+    const splitter = new LineSplitter(max_answer);
     let settled = false,
       answered = false,
-      buf = "",
       sock: Bun.Socket<undefined> | null = null;
     const finish = (end: End) => {
       if (settled) return;
@@ -90,24 +90,24 @@ function converse(
           s.write(JSON.stringify({ op }) + "\n");
         },
         data(_s, chunk) {
-          buf += decoder.decode(chunk, { stream: true });
-          for (let i = buf.indexOf("\n"); i >= 0 && !settled; i = buf.indexOf("\n")) {
-            const text = buf.slice(0, i);
-            buf = buf.slice(i + 1);
+          if (settled) return;
+          for (const text of splitter.push(chunk)) {
             let answer: unknown;
             try {
-              answer = JSON.parse(text);
+              if (text !== null) answer = JSON.parse(text);
             } catch {}
-            // Not corgi-voice's answer: no answer, also in the middle of a
-            // watch, which then fails instead of looking like a quit.
+            // Not corgi-voice's answer, or a line over the limit: no answer,
+            // also in the middle of a watch, which then fails instead of
+            // looking like a quit.
             if (!isAnswer(answer)) return finish("no_answer");
             if (!answered) {
               answered = true;
               clearTimeout(timer);
             }
             if (!onAnswer(answer)) return finish("done");
+            // `onAnswer` may have ended it, by the signal.
+            if (settled) return;
           }
-          if (buf.length > max_answer) finish("no_answer");
         },
         close: gone,
         error: gone,
