@@ -1,6 +1,6 @@
 # Brainstorm Overview
 
-Last updated: 2026-12-22
+Last updated: 2026-12-23
 
 Earlier voice brainstorms (dictation, transcript recording, glossary, speaker separation, the extraction itself) live in `corgi-specs/brainstorm/` as #01 to #04 and #16.
 
@@ -10,7 +10,8 @@ Earlier voice brainstorms (dictation, transcript recording, glossary, speaker se
 |---|------|-------|--------|------|-------|
 | 01 | 2026-11-20 | walkthrough-fixes | done | `002-walkthrough-fixes` | - |
 | 02 | 2026-11-20 | control-channel | done (phase 1; phase 2 replaced by #03) | `003-control-channel` | - |
-| 03 | 2026-11-22 | sidebar-voice-icon | active | - | - |
+| 03 | 2026-11-22 | sidebar-voice-icon | done | `004-sidebar-voice-icon` | - |
+| 04 | 2026-11-29 | helper-terminal-isolation | done (f60e63b, 005600a) | - | - |
 | 05 | 2026-12-22 | code-health-cluster | done | `005-code-health-cluster` | - |
 
 ## Open Threads

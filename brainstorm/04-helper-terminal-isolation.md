@@ -1,7 +1,7 @@
 # Brainstorm: Helper Terminal Isolation
 
 **Date:** 2026-11-29
-**Status:** active
+**Status:** done (f60e63b, 005600a)
 
 ## Problem Framing
 

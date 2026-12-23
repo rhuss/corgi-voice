@@ -1,7 +1,7 @@
 # Brainstorm: Walkthrough Fixes
 
 **Date:** 2026-11-20
-**Status:** active
+**Status:** done (spec `002-walkthrough-fixes`)
 
 ## Problem Framing
 

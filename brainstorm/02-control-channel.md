@@ -1,7 +1,7 @@
 # Brainstorm: Control Channel, Hotkey Mute and Voice Trick
 
 **Date:** 2026-11-20
-**Status:** active
+**Status:** done (phase 1, spec `003-control-channel`; phase 2 replaced by #03)
 
 ## Problem Framing
 

@@ -1,7 +1,7 @@
 # Brainstorm: Sidebar Voice Icon
 
 **Date:** 2026-11-22
-**Status:** active
+**Status:** done (spec `004-sidebar-voice-icon`)
 
 ## Problem Framing
 
