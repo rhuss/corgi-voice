@@ -1,10 +1,16 @@
-//! Viewer data per machine (FR-007): one loop per machine runs
-//! `corgi [--machine NAME] list --json`, each call bounded at 1.5 s, so a
-//! slow machine never holds up another. Each machine is asked every 5 s while
-//! nobody speaks; speech (`attend()`) asks every machine at once and then
-//! every second, until 30 s after the last speech. A delivery takes data
-//! under 2 s old; the window and dictation's gate take data as old as the
-//! idle pace leaves it. The machines come from `corgi machine list`, asked
+//! Viewer data per machine (FR-007): one loop per machine asks `corgi` who
+//! looks at what, each call bounded at 1.5 s, so a slow machine never holds
+//! up another. The first answer is `list --json`, with every pane's label;
+//! that is megabytes in a big Corgi, so from then on the loop asks for the
+//! viewers alone (`rpc` with `viewer.list`), and the full list comes beside
+//! it, every 30 s or when a pane is new. A corgi that does not know
+//! `viewer.list` keeps being asked for the full list. Each machine is asked
+//! every 5 s while nobody speaks; speech (`attend()`) asks every machine at
+//! once and then every second, until 30 s after the last speech. A delivery
+//! takes data under 2 s old; the window and dictation's gate take data as old
+//! as the idle pace leaves it. A machine that misses a call is asked again
+//! at the faster pace and keeps its target for 6 s from the first miss: a
+//! busy Corgi is not a missing one. The machines come from `corgi machine list`, asked
 //! on start and every 30 s. Without it, only the local machine gets a loop
 //! and `list --all-machines --json` fills in the others at the same pace,
 //! bounded like any viewer fetch (it waits for every machine, so one slow
@@ -15,8 +21,8 @@
 import * as subprocess from "../util/subprocess";
 import { Failure } from "../util/failure";
 import { controls } from "../util/text";
-import { firstLine, jsonFrom, notFound, refusal, refused } from "./errors";
-import { parseReply, resolve, not_understood, type Machine, type Resolution } from "./viewers";
+import { firstLine, isMiss, jsonFrom, notFound, refusal, refused, unanswered } from "./errors";
+import { parseReply, resolve, not_understood, type Machine, type Resolution, type Viewer } from "./viewers";
 
 export type PollerOptions = {
   cmd: string;
@@ -25,8 +31,12 @@ export type PollerOptions = {
   idleMs?: number;
   /** How long attending lasts after the last `attend()`, in ms. */
   attendMs?: number;
-  /** How long one `list --json` may take, in ms. */
+  /** How long one call for viewers may take, in ms. */
   boundMs?: number;
+  /** How long a machine that misses calls keeps its target, in ms. */
+  graceMs?: number;
+  /** How often the panes are listed again, in ms. */
+  panesMs?: number;
   /** How often the machine list is asked again, in ms. */
   machineListMs?: number;
   /** How often `list --all-machines` runs when there is no machine list, in ms. */
@@ -39,8 +49,18 @@ type Loop = {
   abort: AbortController;
   timer?: ReturnType<typeof setTimeout>;
   stopped: boolean;
-  /** A `list --json` is in flight. */
+  /** A call for viewers is in flight. */
   busy: boolean;
+  /** Until when that call is `list --json` instead of `viewer.list`:
+   * Infinity before the first answer and after a definite failure, 30 s on
+   * when this corgi does not know `viewer.list`, 0 else. */
+  fullUntil: number;
+  /** The panes are being listed beside the loop. */
+  listing: boolean;
+  /** When the panes were last asked for. */
+  listedAt: number;
+  /** The focused panes that were missing then, joined. */
+  missing: string;
 };
 
 export const interval_ms = 1000,
@@ -54,11 +74,18 @@ export const interval_ms = 1000,
   /** The bound of `machine list`. */
   slow_bound_ms = 3000,
   /** What timers may run late by, on top of an idle interval and a call's bound. */
-  slack_ms = 500;
+  slack_ms = 500,
+  /** How long a machine that misses calls keeps its last target, from the first miss on. */
+  grace_ms = 6000,
+  /** How old a machine's panes (their labels, and whether they take text) may get. */
+  panes_ms = 30_000;
+
+/** The `rpc` request for a machine's viewers alone. */
+const viewer_list = '{"op":"viewer.list"}';
 
 /** A machine before its first answer. */
 export function blank(name: string): Machine {
-  return { name, state: "unreachable", error: "no answer yet", fetchedAt: 0, viewers: [], panes: new Map() };
+  return { name, state: "unreachable", error: "no answer yet", fetchedAt: 0, lateSince: null, viewers: [], panes: new Map() };
 }
 /** The argv for `cmd` on `machine`: `--machine` is left out for the local one. */
 export function on(cmd: string, machine: string, ...args: string[]): string[] {
@@ -103,11 +130,15 @@ export class Poller {
   /** The order `machine list` gave, or null while there is none. */
   private order: string[] | null = null;
   private stopped = false;
+  /** Those waiting in `answer()` for the next call to be over. */
+  private waiting: (() => void)[] = [];
   private readonly cmd: string;
   private readonly intervalMs: number;
   private readonly idleMs: number;
   private readonly attendMs: number;
   private readonly boundMs: number;
+  private readonly graceMs: number;
+  private readonly panesMs: number;
   private readonly machineListMs: number;
   private readonly fallbackMs: number;
   readonly now: () => number;
@@ -118,6 +149,8 @@ export class Poller {
     this.idleMs = opts.idleMs ?? idle_ms;
     this.attendMs = opts.attendMs ?? attend_ms;
     this.boundMs = opts.boundMs ?? bound_ms;
+    this.graceMs = opts.graceMs ?? grace_ms;
+    this.panesMs = opts.panesMs ?? panes_ms;
     this.machineListMs = opts.machineListMs ?? machine_list_ms;
     this.fallbackMs = opts.fallbackMs ?? fallback_ms;
     this.now = opts.now ?? Date.now;
@@ -141,10 +174,32 @@ export class Poller {
     return this.list;
   }
   /** The target now, from the newest data of every machine at most
-   * `freshMs` old: by default as old as the idle pace leaves it, for the
-   * window; a delivery asks for `fresh_ms`. */
-  resolve(freshMs = this.idleMs + this.boundMs + slack_ms): Resolution {
-    return resolve(this.list, this.previous, this.now(), freshMs);
+   * `freshMs` old, as a delivery asks with `fresh_ms`. Without it, the
+   * window's view: data as old as the idle pace leaves it, and that of a
+   * late machine during its grace. */
+  resolve(freshMs?: number): Resolution {
+    return freshMs === undefined
+      ? resolve(this.list, this.previous, this.now(), this.idleMs + this.boundMs + slack_ms, this.graceMs)
+      : resolve(this.list, this.previous, this.now(), freshMs);
+  }
+  /** Asks `machine` now, unless a call is in flight or, for a late machine,
+   * due within an interval; resolves once the next call of any machine is over. */
+  answer(machine: string): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const over = new Promise<void>(resolve => this.waiting.push(resolve)),
+      loop = this.loops.get(machine);
+    if (loop) {
+      if (!this.late(loop.machine)) this.hurry(loop);
+    } else this.hurryFallback();
+    return over;
+  }
+  /** A call is over: whoever waits in `answer()` looks again. */
+  private settled(): void {
+    for (const resolve of this.waiting.splice(0)) resolve();
+  }
+  /** Whether `m` misses calls and still has its grace. */
+  private late(m: Machine): boolean {
+    return m.lateSince !== null && this.now() - m.lateSince <= this.graceMs;
   }
   /** Speech is being heard: when the pace was idle, every machine is asked
    * at once; then every interval until `attendMs` after the last call. */
@@ -157,21 +212,24 @@ export class Poller {
   private attending(): boolean {
     return this.now() < this.until;
   }
-  /** How long a loop waits from the start of one call to the next. */
-  private pace(): number {
-    return this.attending() ? this.intervalMs : this.idleMs;
+  /** How long `m`'s loop waits from the start of one call to the next. */
+  private pace(m: Machine): number {
+    return this.attending() || this.late(m) ? this.intervalMs : this.idleMs;
   }
   /** Asks every machine now that is not being asked already. */
   private wake(): void {
-    for (const loop of this.loops.values())
-      if (!loop.busy && !loop.stopped) {
-        clearTimeout(loop.timer);
-        void this.run(loop);
-      }
-    if (this.falling && !this.fetching) {
-      clearTimeout(this.fallback);
-      void this.fallBack();
-    }
+    for (const loop of this.loops.values()) this.hurry(loop);
+    this.hurryFallback();
+  }
+  private hurry(loop: Loop): void {
+    if (loop.busy || loop.stopped) return;
+    clearTimeout(loop.timer);
+    void this.run(loop);
+  }
+  private hurryFallback(): void {
+    if (!this.falling || this.fetching) return;
+    clearTimeout(this.fallback);
+    void this.fallBack();
   }
   /** A delivery to `machine` succeeded: it wins the next tie between machines. */
   delivered(machine: string): void {
@@ -185,6 +243,7 @@ export class Poller {
     clearTimeout(this.fallback);
     this.abort.abort();
     for (const name of [...this.loops.keys()]) this.drop(name);
+    this.settled();
   }
   /** Asks `machine list` and gives each listed machine a loop, dropping the
    * machines no longer listed. Without an answer, falls back to `--all-machines`. */
@@ -196,7 +255,7 @@ export class Poller {
         timeoutMs: slow_bound_ms,
         signal: this.abort.signal,
       });
-      if (out.timedOut) why = "no answer in time";
+      if (out.timedOut) why = unanswered;
       else if (out.code !== 0) why = firstLine(out.stderr, out.code);
       else if (!(names = machineNames(out.stdout))) why = not_understood;
     } catch (error) {
@@ -265,6 +324,7 @@ export class Poller {
     }
     this.list = this.list.filter(m => listed.has(m.name));
     this.evaluate();
+    this.settled();
   }
   /** The next `--all-machines` call, an interval after the last one started:
    * `fallbackMs` while attending, else no sooner than the idle pace. */
@@ -277,7 +337,16 @@ export class Poller {
   private add(name: string): Promise<void> {
     if (this.loops.has(name) || this.stopped) return Promise.resolve();
     const machine = this.list.find(m => m.name === name) ?? blank(name),
-      loop: Loop = { machine, abort: new AbortController(), stopped: false, busy: false };
+      loop: Loop = {
+        machine,
+        abort: new AbortController(),
+        stopped: false,
+        busy: false,
+        fullUntil: Infinity,
+        listing: false,
+        listedAt: 0,
+        missing: "",
+      };
     if (!this.list.includes(machine)) this.list.push(machine);
     this.loops.set(name, loop);
     return this.run(loop);
@@ -299,28 +368,76 @@ export class Poller {
     await this.poll(loop);
     loop.busy = false;
     if (loop.stopped) return;
-    this.evaluate();
-    const wait = Math.max(0, this.pace() - (this.now() - started));
+    const wait = Math.max(0, this.pace(loop.machine) - (this.now() - started));
     loop.timer = setTimeout(() => void this.run(loop), wait);
+    this.evaluate();
+    this.settled();
   }
-  /** One `list --json` for the loop's machine. */
-  private async poll(loop: Loop): Promise<void> {
-    const m = loop.machine;
+  /** Runs one listing for the loop's machine: its JSON, or why there is none. */
+  private async ask(loop: Loop, timeoutMs: number, ...args: string[]): Promise<{ reply: unknown } | { why: string }> {
     let out: subprocess.Result;
     try {
-      out = await subprocess.run(on(this.cmd, m.name, "list", "--json"), {
-        timeoutMs: this.boundMs,
-        signal: loop.abort.signal,
-      });
+      out = await subprocess.run(on(this.cmd, loop.machine.name, ...args), { timeoutMs, signal: loop.abort.signal });
     } catch (error) {
-      if (loop.stopped) return;
-      this.fail(m, unstarted(this.cmd, error));
-      return;
+      return { why: unstarted(this.cmd, error) };
     }
+    if (out.timedOut) return { why: unanswered };
+    if (out.code !== 0) return { why: refusal(out.stdout, out.stderr) ?? firstLine(out.stderr, out.code) };
+    return { reply: jsonFrom(out.stdout) };
+  }
+  /** One call for the viewers of the loop's machine: the small one, or the
+   * full list while `fullUntil` says so. When the small one fails for
+   * anything but time, the full list decides what that means. */
+  private async poll(loop: Loop): Promise<void> {
+    const m = loop.machine,
+      small = this.now() >= loop.fullUntil;
+    if (small) {
+      const got = await this.ask(loop, this.boundMs, "rpc", viewer_list);
+      if (loop.stopped) return;
+      if ("why" in got && isMiss(got.why)) return this.fail(m, got.why);
+      const parsed = "reply" in got ? parseReply(got.reply) : null;
+      if (parsed?.ok) {
+        this.answered(m, parsed.viewers);
+        void this.listPanes(loop);
+        return;
+      }
+    }
+    const asked = this.now(),
+      got = await this.ask(loop, this.boundMs, "list", "--json");
     if (loop.stopped) return;
-    if (out.timedOut) return this.fail(m, "no answer in time");
-    if (out.code !== 0) return this.fail(m, refusal(out.stdout, out.stderr) ?? firstLine(out.stderr, out.code));
-    this.take(m, jsonFrom(out.stdout));
+    if ("why" in got) this.fail(m, got.why);
+    else this.take(m, got.reply);
+    if (m.state === "ok") {
+      loop.listedAt = asked;
+      loop.missing = "";
+      if (small) loop.fullUntil = this.now() + this.panesMs;
+      else if (loop.fullUntil === Infinity) loop.fullUntil = 0;
+    } else if (!isMiss(m.error ?? "")) loop.fullUntil = Infinity;
+    else if (loop.fullUntil === Infinity) loop.fullUntil = 0;
+  }
+  /** Lists the panes beside the loop, which goes on meanwhile, when it is
+   * time: a focused pane is new or takes no text (it may again by now), or
+   * the list is old. A pane that stays missing is looked up at the idle
+   * pace. Only the panes are taken: the viewers are newer in the loop. */
+  private async listPanes(loop: Loop): Promise<void> {
+    const m = loop.machine,
+      now = this.now(),
+      focused = m.viewers.flatMap(v => (v.pane === null ? [] : [v.pane])),
+      missing = focused.filter(id => !m.panes.has(id)).join(),
+      gone = focused.some(id => m.panes.get(id)?.exited || m.panes.get(id)?.dormant),
+      age = now - loop.listedAt;
+    if (loop.listing || !(gone || (missing && missing !== loop.missing) || age >= (missing ? this.idleMs : this.panesMs)))
+      return;
+    loop.listing = true;
+    loop.listedAt = now;
+    loop.missing = missing;
+    const got = await this.ask(loop, slow_bound_ms, "list", "--json");
+    loop.listing = false;
+    if (loop.stopped || "why" in got) return;
+    const parsed = parseReply(got.reply);
+    if (!parsed.ok) return;
+    m.panes = parsed.panes;
+    this.evaluate();
   }
   /** A machine's `list --json` reply, parsed (from its own call or `--all-machines`). */
   private take(m: Machine, reply: unknown): void {
@@ -331,17 +448,27 @@ export class Poller {
       if (m.state !== "not-understood") this.log(`corgi: ${m.name}: ${not_understood}`);
       m.state = "not-understood";
       m.error = not_understood;
+      m.lateSince = null;
       return;
     }
+    m.panes = parsed.panes;
+    this.answered(m, parsed.viewers);
+  }
+  /** `m` answered with its viewers. */
+  private answered(m: Machine, viewers: Viewer[]): void {
     if (m.state !== "ok") this.log(`corgi: ${m.name}: answering`);
     m.state = "ok";
     m.error = null;
+    m.lateSince = null;
     m.fetchedAt = this.now();
-    m.viewers = parsed.viewers;
-    m.panes = parsed.panes;
+    m.viewers = viewers;
   }
+  /** A call for `m` failed. A miss right after an answer makes it late; more
+   * misses leave it so, and anything definite ends that. */
   private fail(m: Machine, why: string): void {
     if (m.error !== why) this.log(`corgi: ${m.name}: ${why}`);
+    if (!isMiss(why)) m.lateSince = null;
+    else if (m.state === "ok") m.lateSince = this.now();
     m.state = "unreachable";
     m.error = why;
   }

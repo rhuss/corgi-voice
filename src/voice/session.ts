@@ -1,6 +1,6 @@
 //! corgi-voice's pipeline: microphone frames become utterances, Whisper's
 //! text is cleaned and classified, and one delivery at a time goes to Corgi.
-//! The link (CorgiLink) holds each delivery to 2 s, and only the link does:
+//! The link (CorgiLink) holds each delivery to 6 s, and only the link does:
 //! the session waits for what `type()` settles with. Mute lives here alone:
 //! nothing about it goes to Corgi.
 import * as wav from "./wav";

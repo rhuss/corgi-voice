@@ -84,6 +84,7 @@ function machine(name: string, viewers: Machine["viewers"], extra: Partial<Machi
     state: "ok",
     error: null,
     fetchedAt: now - 100,
+    lateSince: null,
     viewers,
     panes: new Map(),
     ...extra,
@@ -197,6 +198,22 @@ test("a machine that is not ok is not a candidate even with recent data", () => 
   const local = machine("local", [v(1, 10, 1)], { state: "unreachable", error: "x" }),
     remote = machine("marovo", [v(2, 20, 1)]);
   expect(resolve([local, remote], null, now).target?.machine).toBe("marovo");
+});
+
+test("a machine that is late keeps its target for the grace given, counted from its first miss", () => {
+  const late = (since: number, fetchedAt = now - 12_000) =>
+    machine("local", [v(1, 10, 1)], { state: "unreachable", error: "no answer in time", lateSince: since, fetchedAt });
+  expect(resolve([late(now - 6000)], null, now, 7000, 6000).target?.pane).toBe(10);
+  expect(resolve([late(now - 6001)], null, now, 7000, 6000)).toMatchObject({
+    target: null,
+    reason: "Corgi unreachable: no answer in time",
+    why: "unreachable",
+  });
+  // Without a grace only the age of its data counts.
+  expect(resolve([late(now - 10)], null, now).target).toBeNull();
+  expect(resolve([late(now - 10, now - 2000)], null, now).target?.pane).toBe(10);
+  // A machine that never answered has nothing to keep.
+  expect(resolve([late(now - 10, 0)], null, now, 7000, 6000).target).toBeNull();
 });
 
 test("a viewer showing a machine that stopped answering names that machine", () => {

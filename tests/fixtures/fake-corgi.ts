@@ -15,6 +15,9 @@ export type Scenario = {
   machineList?: Reply;
   /** `[--machine NAME] list --json` per machine; a machine not listed fails with `UnknownMachine`. */
   machines?: Record<string, Reply>;
+  /** `[--machine NAME] rpc '{"op":"viewer.list"}'` per machine; left out, what
+   * `machines` answers for it, without everything but its viewers. */
+  viewers?: Record<string, Reply>;
   /** `list --all-machines --json`. */
   allMachines?: Reply;
   /** `pane send` per `machine:pane` key, else `default`; the default succeeds. */
@@ -23,6 +26,16 @@ export type Scenario = {
 
 export const default_help =
   "Usage:\n  corgi pane send ID|current TEXT|--stdin [--enter]\n";
+
+/** A `list --json` reply cut down to what `viewer.list` answers. */
+function viewersOnly(reply: Reply | undefined): Reply | undefined {
+  try {
+    const { ok, viewers } = JSON.parse(reply!.stdout!);
+    return { ...reply, stdout: JSON.stringify({ ok, viewers }) + "\n" };
+  } catch {
+    return reply;
+  }
+}
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2),
@@ -51,6 +64,9 @@ async function main(): Promise<number> {
     reply = scenario.allMachines ?? { stderr: "corgi: unsupported\n", code: 1 };
   else if (args[0] === "list" && args.includes("--json"))
     reply = scenario.machines?.[machine] ?? { stderr: "corgi: UnknownMachine\n", code: 1 };
+  else if (args[0] === "rpc" && args[1] === '{"op":"viewer.list"}')
+    reply = scenario.viewers?.[machine] ??
+      viewersOnly(scenario.machines?.[machine]) ?? { stderr: "corgi: UnknownMachine\n", code: 1 };
   else if (sending) {
     const pane = args[2];
     reply = scenario.send?.[`${machine}:${pane}`] ?? scenario.send?.default ?? {};

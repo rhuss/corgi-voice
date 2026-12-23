@@ -1,5 +1,16 @@
 import { test, expect, afterEach } from "bun:test";
-import { Poller, machineNames, attend_ms, bound_ms, fallback_ms, idle_ms, interval_ms, machine_list_ms } from "../../src/corgi/poller";
+import {
+  Poller,
+  machineNames,
+  attend_ms,
+  bound_ms,
+  fallback_ms,
+  grace_ms,
+  idle_ms,
+  interval_ms,
+  machine_list_ms,
+  panes_ms,
+} from "../../src/corgi/poller";
 import { fresh_ms } from "../../src/corgi/viewers";
 import { fakeCorgi, listJson, listReply, machineList, type FakeCorgi, type Scenario } from "../fixtures/corgi";
 
@@ -28,8 +39,14 @@ const local = listReply([{ id: 1, pane: 10, active: 5 }], [{ id: 10, name: "here
 const asked = (fake: FakeCorgi) =>
   fake
     .calls()
-    .filter(c => c.argv.includes("list") && c.argv.includes("--json") && !c.argv.includes("--all-machines"))
+    .filter(c => c.argv.includes("rpc") || (c.argv.includes("--json") && !c.argv.includes("--all-machines")))
     .map(c => (c.argv[0] === "--machine" ? c.argv[1] : "local"));
+/** How often the local machine was asked for its viewers alone, and for everything. */
+const small = (fake: FakeCorgi) => fake.calls().filter(c => c.argv.join(" ") === 'rpc {"op":"viewer.list"}').length,
+  full = (fake: FakeCorgi) => fake.calls().filter(c => c.argv.join(" ") === "list --json").length;
+/** The local machine with a viewer on `pane`, and that pane's name if it is listed. */
+const on = (pane: number, name?: string) => listReply([{ id: 1, pane, active: 5 }], name ? [{ id: pane, name }] : []);
+const hangs = { delayMs: 10_000 };
 
 test("machine names come from machine list, past its notice line", async () => {
   const { fake, poller } = make({ machineList: machineList(["local", "marovo"]), machines: { local, marovo: remote } });
@@ -277,7 +294,121 @@ test("machine names that would read as options or hold spaces are never passed t
   ]);
 });
 
+test("a call without an answer keeps the target for the grace, silently; then it is gone, and an answer brings it back", async () => {
+  let offset = 0;
+  const { fake, poller } = make({ machines: { local } }, { boundMs: 1000, now: () => Date.now() + offset });
+  await poller.start();
+  const seen: (string | null)[] = [];
+  poller.on("change", r => seen.push(r.reason));
+  fake.set({ machines: { local: { ...local, ...hangs } } });
+  await until(() => poller.machines[0].error === "no answer in time");
+  expect(poller.resolve().target).toMatchObject({ machine: "local", pane: 10, label: "here" });
+  await Bun.sleep(300);
+  expect(seen).toEqual([]);
+  // A second miss does not start the grace anew.
+  offset = grace_ms;
+  await until(() => seen.length === 1);
+  expect(seen).toEqual(["Corgi unreachable: no answer in time"]);
+  await Bun.sleep(1200);
+  expect(poller.resolve().target).toBeNull();
+  fake.set({ machines: { local } });
+  await until(() => seen.length === 2);
+  expect(poller.resolve().target?.pane).toBe(10);
+}, 15_000);
+
+test("corgi's own RequestTimedOut is a miss like ours, and asks for nothing more", async () => {
+  const { fake, poller } = make({ machines: { local } });
+  await poller.start();
+  fake.set({ machines: { local: { stderr: "corgi: RequestTimedOut\n", code: 1 } } });
+  await until(() => poller.machines[0].error === "RequestTimedOut");
+  expect(poller.resolve().target?.pane).toBe(10);
+  expect(full(fake)).toBe(1);
+});
+
+test("a definite failure ends the target at once, and a miss after it does not bring it back", async () => {
+  const { fake, poller } = make({ machines: { local } }, { boundMs: 1000 });
+  await poller.start();
+  fake.set({ machines: { local: { stderr: "corgi: daemon not running\n", code: 1 } } });
+  await until(() => poller.machines[0].error === "daemon not running");
+  expect(poller.resolve().target).toBeNull();
+  fake.set({ machines: { local: { ...local, ...hangs } } });
+  await until(() => poller.machines[0].error === "no answer in time");
+  expect(poller.resolve().target).toBeNull();
+}, 10_000);
+
+test("a machine that missed a call is asked again at the interval, also while idle", async () => {
+  const { fake, poller } = make({ machines: { local } }, { idleMs: 8000, attendMs: 1, boundMs: 1000 });
+  await poller.start();
+  fake.set({ machines: { local: { ...local, ...hangs } } });
+  poller.attend();
+  await until(() => poller.machines[0].error === "no answer in time");
+  fake.set({ machines: { local } });
+  await until(() => poller.machines[0].state === "ok", 4000);
+}, 15_000);
+
+test("after the first answer only the viewers are asked for; the panes come again when they are due", async () => {
+  const { fake, poller } = make({ machines: { local } }, { panesMs: 2000 });
+  await poller.start();
+  await until(() => small(fake) >= 3);
+  expect(full(fake)).toBe(1);
+  fake.set({ machines: { local: on(10, "renamed") } });
+  await until(() => poller.resolve().target?.label === "renamed");
+  expect(full(fake)).toBe(2);
+});
+
+test("a pane not seen before is looked up at once", async () => {
+  const { fake, poller } = make({ machines: { local } });
+  await poller.start();
+  fake.set({ machines: { local: on(11, "new") } });
+  await until(() => poller.resolve().target?.label === "new");
+  expect(full(fake)).toBe(2);
+});
+
+test("a full list that hangs holds nothing up: the viewers are still followed", async () => {
+  const { fake, poller } = make({ machines: { local } }, { boundMs: 1000 });
+  await poller.start();
+  fake.set({ machines: { local: { ...on(11), ...hangs } }, viewers: { local: on(11) } });
+  await until(() => poller.resolve().target?.pane === 11);
+  expect(poller.resolve().target?.label).toBe("pane 11");
+  fake.set({ machines: { local: { ...on(12), ...hangs } }, viewers: { local: on(12) } });
+  await until(() => poller.resolve().target?.pane === 12, 2000);
+  expect(poller.machines[0].state).toBe("ok");
+}, 10_000);
+
+test("a focused pane that takes no text is looked up again until it does", async () => {
+  const pane = (exited: boolean) => listReply([{ id: 1, pane: 10, active: 5 }], [{ id: 10, name: "here", exited }]);
+  const { fake, poller } = make({ machines: { local: pane(true) } });
+  await poller.start();
+  expect(poller.resolve().target?.gone).toBe(true);
+  fake.set({ machines: { local: pane(false) } });
+  await until(() => poller.resolve().target?.gone === false);
+});
+
+test("a corgi without viewer.list is asked for the full list instead, and the small one is tried again later", async () => {
+  // As Corgi answers an operation it does not know: no viewers, exit code 0.
+  const { fake, poller } = make(
+    { machines: { local }, viewers: { local: { stdout: '{"err":"UnknownOperation"}\n' } } },
+    { panesMs: 2000 },
+  );
+  await poller.start();
+  await until(() => full(fake) >= 4);
+  expect(small(fake)).toBe(1);
+  expect(poller.resolve().target).toMatchObject({ pane: 10, label: "here" });
+  await until(() => small(fake) >= 2);
+  expect(poller.machines[0].state).toBe("ok");
+}, 10_000);
+
+test("answer() asks a machine at once and resolves when it was asked", async () => {
+  const { fake, poller } = make({ machines: { local } }, { idleMs: 8000 });
+  await poller.start();
+  fake.set({ machines: { local: on(11, "new") } });
+  await poller.answer("local");
+  expect(poller.resolve().target?.pane).toBe(11);
+});
+
 test("the defaults: each machine asked every 5 s, and every second for 30 s after speech, bounded below the 2 s freshness, the list every 30 s", () => {
+  expect(grace_ms).toBe(6000);
+  expect(panes_ms).toBe(30_000);
   expect(idle_ms).toBe(5000);
   expect(attend_ms).toBe(30_000);
   expect(interval_ms).toBe(1000);

@@ -43,8 +43,8 @@ test("watch resolves with the first view of the target", async () => {
   expect(await link.watch()).toEqual({ viewer: true, focus: "shell", machine: "local", reason: null, why: null, source: null });
 });
 
-test("the delivery bound is 2000 ms unless a test shortens it (FR-012)", () => {
-  expect(deadline_ms).toBe(2000);
+test("the delivery bound is 6000 ms unless a test shortens it (FR-012)", () => {
+  expect(deadline_ms).toBe(6000);
 });
 
 test("a delivery types the text with pane send --stdin, no trailing newline, never --enter", async () => {
@@ -90,7 +90,7 @@ test("a leading space joins deliveries to the same pane while the viewer's activ
 });
 
 test("failed and abandoned deliveries do not count for the leading space", async () => {
-  const { link, fake } = make({ ...one, send: { "local:5": { code: 1, stderr: "corgi: Weird\n" } } });
+  const { link, fake } = make({ ...one, send: { "local:5": { code: 1, stderr: "corgi: Weird\n" } } }, { deliverMs: 2000 });
   await link.watch();
   expect(await rejection(link.type("lost"))).toBe("Weird");
   fake.set(one);
@@ -109,8 +109,8 @@ test("failed and abandoned deliveries do not count for the leading space", async
   expect(fake.sends().map(s => s.stdin)).toEqual(["lost", "kept", " slow", " odd", " after"]);
 }, 15_000);
 
-test("a delivery with no answer is abandoned at 2 s, killed, and the next waits for it", async () => {
-  const { link, fake } = make({ ...one, send: { "local:5": { delayMs: 5000 } } });
+test("a delivery with no answer is abandoned at its bound, killed, and the next waits for it", async () => {
+  const { link, fake } = make({ ...one, send: { "local:5": { delayMs: 5000 } } }, { deliverMs: 2000 });
   await link.watch();
   const started = Date.now();
   expect(await rejection(link.type("stuck"))).toBe("Timeout");
@@ -140,17 +140,77 @@ test("deliveries run strictly one at a time in order", async () => {
   for (let i = 1; i < sends.length; i++) expect(sends[i].at - sends[i - 1].at).toBeGreaterThanOrEqual(150);
 }, 15_000);
 
-test("only stale viewer data at delivery: no pane send, NoViewer", async () => {
-  let offset = 0;
-  const { link, fake } = make(one, { now: () => Date.now() + offset });
-  await link.watch();
-  // Corgi stops answering; what was fetched ages past 2 s.
-  fake.set({ machines: { local: { ...one.machines!.local, delayMs: 10_000 } } });
-  await Bun.sleep(400);
-  offset = 3000;
-  expect(await rejection(link.type("too late"))).toBe("NoViewer");
-  expect(fake.sends()).toEqual([]);
+/** `scenario` with its local machine not answering. */
+const stalled = (scenario: Scenario): Scenario => ({
+  ...scenario,
+  machines: { ...scenario.machines, local: { ...scenario.machines!.local, delayMs: 10_000 } },
 });
+/** A link whose Corgi stopped answering, its data over 2 s old. */
+async function late(scenario: Scenario, opts: Partial<CorgiLinkOptions> = {}) {
+  let offset = 0;
+  const made = make(scenario, { boundMs: 1000, now: () => Date.now() + offset, ...opts });
+  await made.link.watch();
+  await until(() => made.link.poller.machines.length === (scenario.machineList ? 2 : 1));
+  await until(() => made.link.poller.machines.every(m => m.state === "ok"));
+  made.fake.set(stalled(scenario));
+  await until(() => made.link.poller.machines.find(m => m.name === "local")!.error === "no answer in time");
+  offset = 3000;
+  return made;
+}
+
+test("a delivery while Corgi does not answer waits for it, then is typed", async () => {
+  const { link, fake } = await late(one);
+  const typed = link.type("patience");
+  await Bun.sleep(300);
+  expect(fake.sends()).toEqual([]);
+  fake.set(one);
+  expect(await typed).toEqual({ machine: "local", pane: 5, viewer: 1 });
+  expect(fake.sends().map(s => s.stdin)).toEqual(["patience"]);
+}, 10_000);
+
+test("a delivery whose Corgi does not answer by the bound is never sent, and the next is typed", async () => {
+  const lines: string[] = [],
+    { link, fake } = await late(one, { deliverMs: 700, log: l => lines.push(l) });
+  const given_up = await ended(link, "too late");
+  expect(given_up.why).toBe("NotSent");
+  expect(given_up.ms).toBeLessThan(1200);
+  expect(lines.filter(l => l.startsWith("delivery:"))).toEqual([
+    expect.stringMatching(/^delivery: failed ms=\d+ error=NotSent$/),
+  ]);
+  fake.set(one);
+  await until(() => link.poller.machines[0].state === "ok");
+  await link.type("next");
+  expect(fake.sends().map(s => s.stdin)).toEqual(["next"]);
+}, 10_000);
+
+test("a delivery waits for the machine the window shows, rather than go to another that answers", async () => {
+  const both: Scenario = {
+    machineList: machineList(["local", "marovo"]),
+    machines: {
+      local: listReply([{ id: 1, pane: 5, active: 10 }], [{ id: 5, name: "shell" }]),
+      marovo: listReply([{ id: 3, pane: 70, active: 4 }], [{ id: 70, name: "agent" }]),
+    },
+  };
+  const { link, fake } = await late(both);
+  const typed = link.type("for local");
+  // marovo answers meanwhile, with a pane that would take the text.
+  await until(() => link.poller.resolve(2000).target?.machine === "marovo");
+  await Bun.sleep(300);
+  expect(fake.sends()).toEqual([]);
+  fake.set(both);
+  expect(await typed).toEqual({ machine: "local", pane: 5, viewer: 1 });
+}, 10_000);
+
+test("closing the link ends a delivery that waits for Corgi", async () => {
+  const { link, fake } = await late(one);
+  const waiting = ended(link, "never");
+  await Bun.sleep(100);
+  link.close();
+  const { why, ms } = await waiting;
+  expect(why).toBe("NoViewer");
+  expect(ms).toBeLessThan(700);
+  expect(fake.sends()).toEqual([]);
+}, 10_000);
 
 test("no viewer at delivery: no pane send, NoViewer", async () => {
   const { link, fake } = make({ machines: { local: listReply([{ id: 1, pane: null, active: 1 }]) } });
@@ -442,7 +502,7 @@ test("each delivery leaves one log line: outcome, machine, pane, time, exit code
     said = "Remote machines are experimental; bug reports are appreciated.\ncorgi: NoPane: pane 5 is gone\n";
   const { link, fake } = make(
     { ...one, send: { "local:5": { code: 1, stderr: said } } },
-    { log: line => lines.push(line) },
+    { deliverMs: 2000, log: line => lines.push(line) },
   );
   await link.watch();
   expect(await rejection(link.type("dictated words one"))).toBe("pane gone");
@@ -486,23 +546,25 @@ test("a pane that takes no text, and the voice's own pane, are logged without a 
 test("attending asks Corgi at once instead of at the next idle poll", async () => {
   const { fake, link } = make(one, { idleMs: 5000 });
   await link.watch();
-  const lists = () => fake.calls().filter(c => c.argv.join(" ") === "list --json").length,
+  const lists = () => fake.calls().filter(c => c.argv[0] === "rpc").length,
     before = lists();
   link.attend();
   await until(() => lists() > before, 500);
 });
 
-test("a delivery needs data under 2 s old, while the window keeps its target between idle polls", async () => {
+test("a delivery on data over 2 s old asks Corgi first, while the window keeps its target between idle polls", async () => {
   let offset = 0;
-  const { link } = make(one, { idleMs: 5000, boundMs: 1500, now: () => Date.now() + offset }),
+  const { link, fake } = make(one, { idleMs: 5000, boundMs: 1500, now: () => Date.now() + offset }),
     views: Seen[] = [];
   expect((await link.watch()).viewer).toBe(true);
   link.on("viewer", v => views.push(v));
   offset = 3000;
-  expect(await rejection(link.type("hello"))).toBe("NoViewer");
   // The window saw no change: 3 s old data still shows the target.
   await Bun.sleep(250);
   expect(views).toEqual([]);
+  // The user moved on since: the text follows.
+  fake.set({ machines: { local: listReply([{ id: 1, pane: 6, active: 11 }], [{ id: 6, name: "build" }]) } });
+  expect(await link.type("hello")).toEqual({ machine: "local", pane: 6, viewer: 1 });
 });
 
 /** A poller that always resolves to pane 5 of the local machine and runs nothing. */
@@ -605,7 +667,7 @@ test("an answer after the bound does not count, also when its process ended by i
 
 test("a text handed over right after an abandoned one waits for the dead process and is still typed in time", async () => {
   const lines: string[] = [],
-    { link, fake } = make({ ...one, send: { "local:5": { delayMs: 5000 } } }, { log: l => lines.push(l) });
+    { link, fake } = make({ ...one, send: { "local:5": { delayMs: 5000 } } }, { deliverMs: 2000, log: l => lines.push(l) });
   await link.watch();
   expect(await rejection(link.type("stuck"))).toBe("Timeout");
   fake.set(one);

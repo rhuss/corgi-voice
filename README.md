@@ -14,7 +14,7 @@ It talks to Corgi only through the `corgi` command line, so it works with a stoc
 - `whisper-server` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp), a version that knows `--vad` (`brew install whisper-cpp` on macOS).
 - `ffmpeg` for audio capture (`brew install ffmpeg`, or your distribution's package).
   On macOS it records through AVFoundation, on Linux through PulseAudio or PipeWire.
-- `corgi` with `corgi pane send ID --stdin` and viewer data in `corgi list --json`.
+- `corgi` with `corgi pane send ID --stdin` and viewer data in `corgi list --json`; one that also answers `corgi rpc '{"op":"viewer.list"}'` is asked for far less data.
   Run `corgi pane send --help`: the usage line must mention `--stdin`.
 
 No Corgi source tree, native build or Zig toolchain is needed.
@@ -97,6 +97,7 @@ If your `corgi` is an alias, pass the executable's path: `corgi-voice --corgi ~/
 When your viewer shows a Corgi remote machine, the text goes to the focused pane there.
 corgi-voice asks `corgi machine list` for the machines and polls each one on its own, so a slow machine never holds up the local one.
 It asks each machine every 5 seconds while you are quiet; when you speak it asks at once, then every second until 30 seconds after you stop, so the text goes where the focus is as you finish.
+When Corgi is busy and misses a call, the target stays for 6 seconds, and a finished text waits up to 6 seconds for Corgi to answer before it is given up.
 The window can lag a focus change by up to 5 seconds until you speak.
 Audio never leaves your machine; only the text goes to `corgi pane send --machine NAME`.
 
@@ -371,8 +372,8 @@ That end includes the filter's padding, so compare it with `kept=` and `pad=` ra
 To report it, `--verbose` asks Whisper for subtitles instead of plain text, as their cues carry the segment times.
 If sentence endings are lost with music or a raised threshold, lengthen post-roll or pick "whole pause", and compare these values with the utterance's duration.
 
-The log also has one `delivery:` line per text handed over for typing: whether it was delivered, failed or abandoned at the 2 second bound, the machine and pane, the time it took from the handover, the exit code, and the first line of what `corgi` said when it failed.
-A text whose 2 seconds ran out while it still waited for the one before it is given up and never sent: its line says `failed` with `error=NotSent`, and its row in the window "not sent in time".
+The log also has one `delivery:` line per text handed over for typing: whether it was delivered, failed or abandoned at the 6 second bound, the machine and pane, the time it took from the handover, the exit code, and the first line of what `corgi` said when it failed.
+A text whose 6 seconds ran out while it still waited, for the one before it or for Corgi to answer, is given up and never sent: its line says `failed` with `error=NotSent`, and its row in the window "not sent in time".
 The dictated text itself is never logged.
 A machine, or `corgi machine list`, that stops answering is logged once per distinct failure, and once when it answers again.
 

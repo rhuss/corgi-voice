@@ -11,9 +11,10 @@ Entities carried over unchanged from the source branch (`Utterance`, `VoiceSetti
 | `error` | string \| null | short reason when not ok |
 | `fetchedAt` | number (ms) | time the latest successful poll finished |
 | `viewers` | `Viewer[]` | from the latest successful poll |
-| `panes` | `Map<number, PaneInfo>` | from the latest successful poll |
+| `lateSince` | number (ms) \| null | since when it misses calls it used to answer |
+| `panes` | `Map<number, PaneInfo>` | from the latest full list, at most about 30 s old |
 
-Rule: a machine is a candidate source only when `state = ok` and `now - fetchedAt <= 2000` (FR-007).
+Rule: at delivery a machine is a candidate source only when it answers or is late, and `now - fetchedAt <= 2000`; for the window and dictation, also while `now - lateSince <= 6000` (FR-007).
 
 ## Viewer
 

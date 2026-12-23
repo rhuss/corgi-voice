@@ -4,7 +4,7 @@ import { test, expect, afterEach } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CorgiLink } from "../../src/corgi/link";
+import { CorgiLink, type CorgiLinkOptions } from "../../src/corgi/link";
 import { VoiceSession } from "../../src/voice/session";
 import { Segmenter } from "../../src/voice/segmenter";
 import { Recorder } from "../../src/voice/recorder";
@@ -23,10 +23,10 @@ afterEach(() => {
 const one: Scenario = {
   machines: { local: listReply([{ id: 1, pane: 5, active: 10 }], [{ id: 5, name: "shell" }]) },
 };
-function make(scenario: Scenario, script: string[], recorder?: Recorder) {
+function make(scenario: Scenario, script: string[], recorder?: Recorder, opts: Partial<CorgiLinkOptions> = {}) {
   const fake = fakeCorgi(scenario);
   const s = new VoiceSession({
-    link: new CorgiLink({ cmd: fake.cmd, intervalMs: 100, idleMs: 100, boundMs: 4000 }),
+    link: new CorgiLink({ cmd: fake.cmd, intervalMs: 100, idleMs: 100, boundMs: 4000, ...opts }),
     transcriber: { transcribe: async () => ({ text: script.shift() ?? "" }), on: () => {} },
     segmenter: new Segmenter({ threshold: 44, timing: { silence: 0.5 }, now: () => performance.now() }),
     now: () => performance.now(),
@@ -111,6 +111,7 @@ function allowed(argv: string[]): boolean {
     shape = a.join(" ");
   return (
     shape === "list --json" ||
+    shape === 'rpc {"op":"viewer.list"}' ||
     shape === "machine list" ||
     shape === "list --all-machines --json" ||
     shape === "pane send --help" ||
@@ -163,6 +164,24 @@ test("only text crosses to Corgi: every call is a listing or a pane send, and st
   expect(said).not.toContain("kept only");
 });
 
+test("a passage spoken while Corgi misses a call is typed once Corgi answers", async () => {
+  const { fake, s } = make(one, ["not lost"], undefined, { boundMs: 1000 });
+  await s.start();
+  const pcm = shapes.speech(),
+    half = 16_000;
+  for (let at = 0; at < half; at += 320) s.frame(pcm.subarray(at, at + 320));
+  expect(s.history[0]?.status).toBe("recording");
+  fake.set({ machines: { local: { ...one.machines!.local, delayMs: 10_000 } } });
+  const { poller } = (s as unknown as { deps: { link: CorgiLink } }).deps.link;
+  await until(() => poller.machines[0].error === "no answer in time");
+  await Bun.sleep(200);
+  expect([s.viewer, s.link_state, s.history[0].status]).toEqual([true, "connected", "recording"]);
+  for (let at = half; at < pcm.length; at += 320) s.frame(pcm.subarray(at, at + 320));
+  fake.set(one);
+  await until(() => s.history.at(-1)?.status === "delivered");
+  expect(fake.sends().map(c => c.stdin)).toEqual(["not lost"]);
+}, 15_000);
+
 test("mute lives in corgi-voice: m sends nothing to Corgi and drops speech in flight", async () => {
   const { fake, s } = make(one, ["muted words", "after unmute"]);
   await s.start();
@@ -184,7 +203,7 @@ test("mute lives in corgi-voice: m sends nothing to Corgi and drops speech in fl
   const kinds = new Set(
     fake.calls().map(c => {
       const a = c.argv[0] === "--machine" ? c.argv.slice(2) : c.argv;
-      if (a[0] === "list") return "list";
+      if (a[0] === "list" || a.join(" ") === 'rpc {"op":"viewer.list"}') return "list";
       if (a[0] === "machine" && a[1] === "list") return "machine list";
       if (a[0] === "pane" && a[1] === "send") return a.includes("--help") ? "help" : "pane send";
       return a.join(" ");

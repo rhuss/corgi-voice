@@ -163,12 +163,3 @@ Ideas captured from code reviews for future brainstorming.
 - **Summary**: On quit nothing waits for the `pane send` in flight: corgi-voice can end before the SIGKILL that follows its SIGTERM after 200 ms, and before that delivery is logged.
 
 > A `corgi` that ignores SIGTERM then still types the text after the window is gone. A wait of at most 300 ms in the cleanup, next to whisper-server's, would close it.
-
-### list-poll-timeouts
-
-- **Source**: walkthrough
-- **Date**: 2026-12-23
-- **Reference**: 005-code-health-cluster (RUNBOOK step 1)
-- **Summary**: `corgi list --json` returns 1.6 MB, and on a busy machine it takes longer than the poller's 1.5 s bound; the window then loses its target, and what is said meanwhile is discarded or fails.
-
-> Older than 005, which does not change the polling. On 2026-12-22 one window lost the local Corgi 22 times between 21:57 and 23:41; a call took up to 1.0 s when timed by hand. 1.35 MB of the reply is `conversations`, which the poller does not need. Options: a smaller query, if Corgi offers or takes one, or a longer bound, which has to stay below the 2 s freshness of 001 FR-007 or change it.

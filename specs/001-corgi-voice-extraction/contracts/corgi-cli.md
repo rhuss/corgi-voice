@@ -6,10 +6,11 @@ This is the complete list of Corgi interfaces corgi-voice uses (FR-002). Anythin
 |---|---|---|---|
 | `corgi pane send --help` | startup, setup | 3 s | stdout+stderr contain `--stdin` |
 | `corgi machine list` | startup, every 30 s | 3 s | JSON object from the first `{`: `machines[].name` |
-| `corgi list --json` | every 1 s (local) | 1.5 s | `viewers[]`, `result.panes[]` |
-| `corgi --machine NAME list --json` | every 1 s per remote machine | 1.5 s | same as above |
+| `corgi [--machine NAME] rpc '{"op":"viewer.list"}'` | per machine, every 5 s, every 1 s while speaking or after a missed call | 1.5 s | `viewers[]` |
+| `corgi [--machine NAME] list --json` | first call per machine, and instead of `viewer.list` after a definite failure or when that is unknown | 1.5 s | `viewers[]`, `result.panes[]` |
+| `corgi [--machine NAME] list --json` | beside the calls above: every 30 s, and when the focused pane is new or takes no text | 3 s | `result.panes[]` |
 | `corgi list --all-machines --json` | fallback only (no `machine list`), every 1 s | 1.5 s | `machines[]` entries `{machine, ok, err, viewers, result}`; exit code ignored when JSON parses |
-| `corgi [--machine NAME] pane send ID --stdin` | each dictated utterance | 2 s | exit code, first stderr line |
+| `corgi [--machine NAME] pane send ID --stdin` | each dictated utterance | 6 s from the handover, waiting included | exit code, first stderr line |
 
 The command name comes from `--corgi`, else setting `corgi`, else `corgi` (FR-003). `--machine` is omitted for `local`.
 

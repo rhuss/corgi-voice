@@ -1,7 +1,8 @@
 //! The voice session's link to Corgi through its CLI: the poller says where
 //! text would go, and each dictated utterance is typed with
 //! `corgi [--machine X] pane send ID --stdin` (FR-010 to FR-014). Deliveries
-//! run one at a time in order. One timer bounds each, 2 s from its handover:
+//! run one at a time in order. One that finds the target's data too old waits
+//! until Corgi answers again. One timer bounds each, 6 s from its handover:
 //! one that was sent is abandoned then, and its process is gone before the
 //! next starts; one that still waits is given up and never sent. Each
 //! delivery leaves one line in the log, which never holds the text.
@@ -37,6 +38,8 @@ type Delivery = {
   phase: "waiting" | "sent" | "over";
   /** Ends its `pane send`. */
   abort: AbortController;
+  /** Resolves once it is over, for what waits on its behalf. */
+  over: Promise<void>;
   /** Its only bound; none for a text handed over after close(). */
   timer?: ReturnType<typeof setTimeout>;
   resolve: (typed: Typed) => void;
@@ -106,14 +109,16 @@ export class CorgiLink implements VoiceLink {
   /** Types `text` into the target, after the deliveries before it. */
   type(text: string): Promise<Typed> {
     return new Promise<Typed>((resolve, reject) => {
-      const d: Delivery = {
-        text,
-        started: this.now(),
-        phase: "waiting",
-        abort: new AbortController(),
-        resolve,
-        reject,
-      };
+      const over = Promise.withResolvers<void>(),
+        d: Delivery = {
+          text,
+          started: this.now(),
+          phase: "waiting",
+          abort: new AbortController(),
+          over: over.promise,
+          resolve: typed => (over.resolve(), resolve(typed)),
+          reject: error => (over.resolve(), reject(error)),
+        };
       if (this.closed) return this.unsent(d, "NoViewer");
       this.open.add(d);
       d.timer = setTimeout(() => this.expire(d), this.deliverMs);
@@ -153,16 +158,27 @@ export class CorgiLink implements VoiceLink {
     this.end(d, Error("Timeout"));
     d.abort.abort();
   }
+  /** `d`'s target from data at most 2 s old (FR-007), or null when `d` ended
+   * without one. While the machine the window shows has only older data, it
+   * is asked and waited for: another machine that answers meanwhile is not
+   * where the user is looking. */
+  private async target(d: Delivery): Promise<Target | null> {
+    for (;;) {
+      // Given up, or the link closed, while it waited.
+      if (d.phase === "over") return null;
+      // Its time is over too when the process was held up and the timer comes late.
+      if (this.now() - d.started >= this.deliverMs) return this.unsent(d, "NotSent"), null;
+      const { target } = this.poller.resolve(fresh_ms),
+        shown = this.poller.resolve().target;
+      if (target && target.machine === shown?.machine) return target;
+      if (!shown) return this.unsent(d, "NoViewer"), null;
+      await Promise.race([this.poller.answer(shown.machine), d.over]);
+    }
+  }
   /** `d`'s turn: finds its target and sends it there. */
   private async deliver(d: Delivery): Promise<void> {
-    // Given up, or the link closed, while it waited.
-    if (d.phase === "over") return;
-    // Its time is over too when the process was held up and the timer comes late.
-    if (this.now() - d.started >= this.deliverMs) return this.unsent(d, "NotSent");
-    // Resolved again as it starts: the newest data counts, and data over 2 s old does not (FR-007).
-    const r = this.poller.resolve(fresh_ms);
-    if (!r.target) return this.unsent(d, "NoViewer");
-    const target = r.target;
+    const target = await this.target(d);
+    if (!target) return;
     if (target.machine === "local" && this.ownPane !== null && target.pane === this.ownPane)
       return this.unsent(d, "VoicePane", target);
     // An exited or hibernated pane takes no text: "pane gone", as corgi says it (FR-013).

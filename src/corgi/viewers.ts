@@ -1,4 +1,4 @@
-//! Viewer data from `corgi list --json` and the choice of target (FR-006):
+//! Viewer data as `corgi` reports it and the choice of target (FR-006):
 //! pure functions, so the rules can be tested without Corgi.
 import { spaced } from "../util/text";
 
@@ -21,6 +21,9 @@ export type Machine = {
   error: string | null;
   /** When the latest successful poll finished (ms); 0 before the first. */
   fetchedAt: number;
+  /** Since when it misses calls it used to answer; null while it answers,
+   * and once it failed for a definite reason. */
+  lateSince: number | null;
   viewers: Viewer[];
   panes: Map<number, PaneInfo>;
 };
@@ -58,8 +61,9 @@ const number = (v: unknown): number | null => (typeof v === "number" && Number.i
 /** An id as Corgi gives them: a whole number, not negative. */
 const id = (v: unknown): number | null => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : null);
 
-/** The viewers and panes in a parsed `list --json` reply, or in one
- * machine's entry of `list --all-machines --json`. Unknown fields are
+/** The viewers and panes in a parsed `list --json` reply, in one machine's
+ * entry of `list --all-machines --json`, or in a `viewer.list` reply, which
+ * has no panes. Unknown fields are
  * ignored; a reply without a `viewers` array, or with a viewer lacking a
  * whole-number `id` or a numeric `active`, is not understood: dictation holds
  * off rather than guess which viewer the user works in. */
@@ -111,9 +115,11 @@ export function paneLabel(pane: Record<string, unknown>): string {
   }
   return `pane ${number(pane.id) ?? "?"}`;
 }
-/** Whether `m` may choose a target at `now`, its data being at most `freshMs` old. */
-export function isFresh(m: Machine, now: number, freshMs = fresh_ms): boolean {
-  return m.state === "ok" && m.fetchedAt > 0 && now - m.fetchedAt <= freshMs;
+/** Whether `m` may choose a target at `now`: its data is at most `freshMs`
+ * old, or it has been late for no more than `graceMs`. */
+export function isFresh(m: Machine, now: number, freshMs = fresh_ms, graceMs = 0): boolean {
+  if (m.fetchedAt <= 0 || (m.state !== "ok" && m.lateSince === null)) return false;
+  return now - m.fetchedAt <= freshMs || (graceMs > 0 && m.lateSince !== null && now - m.lateSince <= graceMs);
 }
 /** Each fresh machine's candidate: its viewer with a focused pane and the
  * highest `active` (ties: lower id). */
@@ -125,19 +131,25 @@ function candidate(m: Machine): Viewer | null {
 }
 /**
  * The target among `machines` (in Corgi's listing order) at `now` (FR-006):
- * one candidate per fresh machine (data at most `freshMs` old); then the only
+ * one candidate per fresh machine (`isFresh`); then the only
  * watched one; then the machine of the `previous` successful delivery, then
  * `local`, then the first listed. `active` values of different machines are
  * never compared.
  */
-export function resolve(machines: Machine[], previous: string | null, now: number, freshMs = fresh_ms): Resolution {
+export function resolve(
+  machines: Machine[],
+  previous: string | null,
+  now: number,
+  freshMs = fresh_ms,
+  graceMs = 0,
+): Resolution {
+  const fresh = machines.filter(m => isFresh(m, now, freshMs, graceMs));
   const found: { m: Machine; v: Viewer }[] = [];
-  for (const m of machines) {
-    if (!isFresh(m, now, freshMs)) continue;
+  for (const m of fresh) {
     const v = candidate(m);
     if (v) found.push({ m, v });
   }
-  if (!found.length) return { target: null, ...whyNone(machines, now, freshMs) };
+  if (!found.length) return { target: null, ...whyNone(machines, fresh) };
   let pool = found;
   // Watched candidates win over the others; among several, or none, the tie-break goes on.
   if (pool.length > 1) {
@@ -168,16 +180,15 @@ export function resolve(machines: Machine[], previous: string | null, now: numbe
 /** Why there is no target: Corgi's output not understood; a machine that
  * stopped answering while a viewer seems to show it; no viewer; or Corgi
  * unreachable; and the machine whose error that is, if any. */
-function whyNone(machines: Machine[], now: number, freshMs: number): { reason: string; why: Why; source: string | null } {
+function whyNone(machines: Machine[], fresh: Machine[]): { reason: string; why: Why; source: string | null } {
   const misread = (m: Machine) => ({ reason: not_understood, why: "not_understood", source: m.name }) as const,
     local = machines.find(m => m.name === "local");
   if (local?.state === "not-understood") return misread(local);
-  const fresh = machines.filter(m => isFresh(m, now, freshMs));
   if (fresh.length) {
     // A viewer without a focused pane on any machine that answers shows
     // another machine: one that stopped answering, when there is one.
     const elsewhere = fresh.some(m => m.viewers.some(v => v.pane === null)),
-      down = machines.filter(m => !isFresh(m, now, freshMs) && m.state !== "not-understood"),
+      down = machines.filter(m => !fresh.includes(m) && m.state !== "not-understood"),
       // The one whose last answer had a focused viewer is the likeliest.
       likely = down.find(m => m.viewers.some(v => v.pane !== null)) ?? down[0];
     if (elsewhere && likely)

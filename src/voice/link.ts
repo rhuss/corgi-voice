@@ -54,5 +54,5 @@ export class Events {
 }
 /** The delivery bound (FR-012), from the handover on, and the only one: at it
  * CorgiLink rejects the delivery, and kills its `pane send` or, when that has
- * not started, never sends it. */
-export const deadline_ms = 2000;
+ * not started, never sends it. Long enough for a busy Corgi to answer again. */
+export const deadline_ms = 6000;

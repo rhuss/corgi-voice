@@ -45,6 +45,13 @@ export function classify(text: string): Reach {
 export function isMismatch(reason: string): boolean {
   return reach_patterns.mismatch.some(p => p.test(reason));
 }
+/** Our own bound ended a call that only asks. */
+export const unanswered = "no answer in time";
+/** Whether `reason` says that no answer came in time, by our bound or corgi's:
+ * the machine may just be busy. */
+export function isMiss(reason: string): boolean {
+  return reason === unanswered || reach_patterns.no_answer.some(p => p.test(reason));
+}
 /** The JSON object in `text` from its first `{`, past any notice before it, or null. */
 export function jsonFrom(text: string): unknown {
   const at = text.indexOf("{");
